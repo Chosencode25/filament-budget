@@ -9,7 +9,7 @@ from PIL import Image, ImageTk
 from planner import WIDTH_MM
 
 
-def edit_selection(parent, image, apply, *, marks=(), crop=False, initial_crop=None):
+def edit_selection(parent, image, apply, *, marks=(), crop=False, initial_crop=None, allow_line=True):
     window = tk.Toplevel(parent)
     window.title("Side-by-side print test" if crop else "Protect detail")
     window.transient(parent)
@@ -19,7 +19,8 @@ def edit_selection(parent, image, apply, *, marks=(), crop=False, initial_crop=N
     size = min(620, max(360, parent.winfo_screenheight() - 200))
     photo = ImageTk.PhotoImage(image.resize((size, size), Image.Resampling.LANCZOS), master=window)
     scale = size / WIDTH_MM
-    mode = tk.StringVar(window, value="crop" if crop else "line")
+    detail_mode = "line" if allow_line else "letters"
+    mode = tk.StringVar(window, value="crop" if crop else detail_mode)
     message = tk.StringVar(window)
     marks = list(marks)
     selection = initial_crop
@@ -29,11 +30,15 @@ def edit_selection(parent, image, apply, *, marks=(), crop=False, initial_crop=N
     if crop:
         ttk.Label(tool_row, text="Drag a rectangle around the detail you want to print.").pack(side="left")
         message.set("Viewed from the artwork side, the original is on the left. Both use the full print’s scale.")
-    else:
+    elif allow_line:
         ttk.Radiobutton(tool_row, text="Trace a line", variable=mode, value="line").pack(side="left")
         ttk.Radiobutton(tool_row, text="Select light lettering", variable=mode, value="letters").pack(side="left", padx=10)
-        ttk.Button(tool_row, text="Undo", command=lambda: undo()).pack(side="right")
         message.set("Drag along a line, or drag a tight box around light text on a darker background.")
+    else:
+        ttk.Label(tool_row, text="Select light lettering").pack(side="left")
+        message.set("Drag a tight box around light text on a darker background.")
+    if not crop:
+        ttk.Button(tool_row, text="Undo", command=lambda: undo()).pack(side="right")
 
     canvas = tk.Canvas(panel, width=size, height=size, borderwidth=0, highlightthickness=0, cursor="crosshair")
     canvas.pack()

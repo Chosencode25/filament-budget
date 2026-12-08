@@ -91,7 +91,18 @@ def load_profile(path, slots):
     return settings, origin, application
 
 
-def profile_palette(path, slots=None, *, reference=False):
+def profile_palette(path, slots=None, *, reference=False, allow_portable=False):
+    if allow_portable:
+        try:
+            with ZipFile(path) as project:
+                names = project.namelist()
+                if CONFIG not in names and PALETTE_CONFIG in names:
+                    palette = FilamentPalette.decode(project.read(PALETTE_CONFIG))
+                    if slots is not None and set(slots) != set(palette.slots):
+                        raise ValueError("Choose the four slots stored in this model or import a printer project.")
+                    return palette, palette.filaments
+        except BadZipFile as error:
+            raise ValueError("Choose a valid 3MF file with filament settings.") from error
     settings, _, _ = load_profile(path, slots or DEFAULT_SLOTS)
     types = settings.get("filament_type", [])
     available = []
@@ -118,10 +129,14 @@ def production(name):
     return f"{{{PRODUCTION}}}{name}"
 
 
-def add_mesh(resources, number, name, vertices, triangles):
+def add_mesh(resources, number, name, vertices, triangles, *, material=None):
+    attributes = {"id": str(number), "type": "model", "name": name}
+    if material is None:
+        attributes[production("UUID")] = str(uuid4())
+    else:
+        attributes.update(pid="10", pindex=str(material))
     obj = ET.SubElement(
-        resources, core("object"),
-        {"id": str(number), "type": "model", "name": name, production("UUID"): str(uuid4())},
+        resources, core("object"), attributes,
     )
     mesh = ET.SubElement(obj, core("mesh"))
     vertex_list = ET.SubElement(mesh, core("vertices"))
@@ -130,6 +145,47 @@ def add_mesh(resources, number, name, vertices, triangles):
     triangle_list = ET.SubElement(mesh, core("triangles"))
     for a, b, c in triangles:
         ET.SubElement(triangle_list, core("triangle"), v1=str(a), v2=str(b), v3=str(c))
+
+
+def artwork_meshes(layers, top_regions, names):
+    # The planner keeps recipes in viewing order, from backing to face.
+    # Reverse the stack and mirror the artwork for a face-down build.
+    voxels = layers[::-1, ::-1, ::-1].transpose(1, 0, 2)
+    for material, name in enumerate(names):
+        occupied = voxels == material
+        if top_regions:
+            occupied[:, :, 0] = False
+        if occupied.any():
+            vertices, triangles = make_mesh(occupied)
+            verify_mesh(vertices, triangles, occupied)
+            yield material + 1, material, name, vertices, triangles
+
+    for material, polygons in top_regions or ():
+        vertices, triangles = make_face_mesh(polygons)
+        yield material + 5, material, f"{names[material]} artwork face", vertices, triangles
+
+
+def write_package(destination, model, image, *, xml_parts=(), data_parts=()):
+    types = ET.Element("Types", xmlns=CONTENT_TYPES)
+    for extension, content_type in (
+        ("rels", "application/vnd.openxmlformats-package.relationships+xml"),
+        ("model", MODEL_CONTENT_TYPE),
+        ("png", "image/png"),
+        ("config", "application/octet-stream"),
+    ):
+        ET.SubElement(types, "Default", Extension=extension, ContentType=content_type)
+    links = ET.Element("Relationships", xmlns=RELATIONSHIPS)
+    ET.SubElement(links, "Relationship", Target="/" + MODEL_PATH, Id="model", Type=MODEL_RELATIONSHIP)
+    ET.SubElement(links, "Relationship", Target="/" + PREVIEW_PATH, Id="thumbnail", Type=THUMBNAIL_RELATIONSHIP)
+    thumbnail = BytesIO()
+    image.resize((320, 320), Image.Resampling.NEAREST).save(thumbnail, format="PNG")
+
+    with ZipFile(destination, "w", compression=ZIP_DEFLATED) as project:
+        for path, tree in (("[Content_Types].xml", types), ("_rels/.rels", links), (MODEL_PATH, model), *xml_parts):
+            project.writestr(path, ET.tostring(tree, encoding="utf-8", xml_declaration=True))
+        project.writestr(PREVIEW_PATH, thumbnail.getvalue())
+        for path, content in data_parts:
+            project.writestr(path, content)
 
 
 def build_project(destination, title, layers, image, profile, origin, application, slots, top_regions=None, *, palette=None):
@@ -161,7 +217,8 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
     settings = ET.Element("config")
     obj = ET.SubElement(settings, "object", id=assembly_id)
     ET.SubElement(obj, "metadata", key="name", value=title)
-    def add_part(number, name, slot, vertices, triangles):
+    names = (palette or DEFAULT_PALETTE).names
+    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names):
         add_mesh(meshes, number, name, vertices, triangles)
         ET.SubElement(
             components, core("component"),
@@ -169,24 +226,7 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
         )
         part = ET.SubElement(obj, "part", id=str(number), subtype="normal_part")
         ET.SubElement(part, "metadata", key="name", value=name)
-        ET.SubElement(part, "metadata", key="extruder", value=str(slot))
-
-    names = (palette or DEFAULT_PALETTE).names
-    # The planner keeps recipes in viewing order, from backing to face.
-    # Reverse the stack and mirror the artwork for a face-down build.
-    voxels = layers[::-1, ::-1, ::-1].transpose(1, 0, 2)
-    for material, slot in enumerate(slots):
-        occupied = voxels == material
-        if top_regions:
-            occupied[:, :, 0] = False
-        if occupied.any():
-            vertices, triangles = make_mesh(occupied)
-            verify_mesh(vertices, triangles, occupied)
-            add_part(material + 1, names[material], slot, vertices, triangles)
-
-    for material, polygons in top_regions or ():
-        vertices, triangles = make_face_mesh(polygons)
-        add_part(material + 5, f"{names[material]} artwork face", slots[material], vertices, triangles)
+        ET.SubElement(part, "metadata", key="extruder", value=str(slots[material]))
 
     plate = ET.SubElement(settings, "plate")
     ET.SubElement(plate, "metadata", key="plater_id", value="1")
@@ -198,33 +238,42 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
     assemble = ET.SubElement(settings, "assemble")
     ET.SubElement(assemble, "assemble_item", object_id=assembly_id, instance_id="0", transform=transform, offset="0 0 0")
 
-    types = ET.Element("Types", xmlns=CONTENT_TYPES)
-    for extension, content_type in (
-        ("rels", "application/vnd.openxmlformats-package.relationships+xml"),
-        ("model", MODEL_CONTENT_TYPE),
-        ("png", "image/png"),
-        ("config", "application/octet-stream"),
-    ):
-        ET.SubElement(types, "Default", Extension=extension, ContentType=content_type)
-    links = ET.Element("Relationships", xmlns=RELATIONSHIPS)
-    ET.SubElement(links, "Relationship", Target="/" + MODEL_PATH, Id="model", Type=MODEL_RELATIONSHIP)
-    ET.SubElement(links, "Relationship", Target="/" + PREVIEW_PATH, Id="thumbnail", Type=THUMBNAIL_RELATIONSHIP)
     part_links = ET.Element("Relationships", xmlns=RELATIONSHIPS)
     ET.SubElement(part_links, "Relationship", Target="/" + PART_PATH, Id="geometry", Type=MODEL_RELATIONSHIP)
-    thumbnail = BytesIO()
-    image.resize((320, 320), Image.Resampling.NEAREST).save(thumbnail, format="PNG")
+    data = [(CONFIG, json.dumps(profile))]
+    if palette is not None:
+        data.append((PALETTE_CONFIG, palette.encode()))
+    write_package(destination, model, image, xml_parts=(
+        ("3D/_rels/3dmodel.model.rels", part_links), (PART_PATH, geometry), ("Metadata/model_settings.config", settings),
+    ), data_parts=data)
 
-    with ZipFile(destination, "w", compression=ZIP_DEFLATED) as project:
-        for path, tree in (
-            ("[Content_Types].xml", types), ("_rels/.rels", links),
-            (MODEL_PATH, model), ("3D/_rels/3dmodel.model.rels", part_links),
-            (PART_PATH, geometry), ("Metadata/model_settings.config", settings),
-        ):
-            project.writestr(path, ET.tostring(tree, encoding="utf-8", xml_declaration=True))
-        project.writestr(CONFIG, json.dumps(profile))
-        project.writestr(PREVIEW_PATH, thumbnail.getvalue())
-        if palette is not None:
-            project.writestr(PALETTE_CONFIG, palette.encode())
+
+def build_portable_project(destination, title, layers, image, palette, top_regions, estimated_changes):
+    ET.register_namespace("", CORE)
+    model = ET.Element(core("model"), unit="millimeter")
+    ET.SubElement(model, core("metadata"), name="Application").text = "Filament Budget"
+    ET.SubElement(model, core("metadata"), name="Title").text = title
+    ET.SubElement(model, core("metadata"), name="Description").text = (
+        f"Face-down artwork. Use {FIRST_LAYER_MM:.2f} mm first-layer height and {LAYER_MM:.2f} mm regular layers. "
+        f"Use {FIRST_LAYER_LINE_WIDTH_MM:.2f} mm first-layer width for a 0.4 mm nozzle. "
+        f"Planned filament changes: {estimated_changes}. Check the actual count in your slicer."
+    )
+    resources = ET.SubElement(model, core("resources"))
+    materials = ET.SubElement(resources, core("basematerials"), id="10")
+    for filament in palette.filaments:
+        ET.SubElement(materials, core("base"), name=filament.name, displaycolor=filament.color + "FF")
+    parts = []
+    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, palette.names):
+        add_mesh(resources, number, name, vertices, triangles, material=material)
+        parts.append(number)
+
+    assembly = ET.SubElement(resources, core("object"), id="9", type="model", name=title)
+    components = ET.SubElement(assembly, core("components"))
+    for number in parts:
+        ET.SubElement(components, core("component"), objectid=str(number))
+    build = ET.SubElement(model, core("build"))
+    ET.SubElement(build, core("item"), objectid="9")
+    write_package(destination, model, image, data_parts=((PALETTE_CONFIG, palette.encode()),))
 
 
 def verify_slice(project, folder, slicer):
@@ -260,6 +309,49 @@ def verify_slice(project, folder, slicer):
     return layer_count, changes
 
 
+def write_artwork(planner, plan, write, progress, *, test_crop, follow_edges):
+    progress(f"Building artwork with {plan.changes} estimated changes…")
+    masks, grid_image = planner.render(plan)
+    follow_edges = follow_edges and test_crop is None
+    if follow_edges:
+        progress("Following edges in the source image…")
+    regions = planner.top_geometry(plan, masks, follow_edges=follow_edges)
+    if test_crop is not None:
+        from print_coupon import build_test_coupon
+
+        masks, image, regions = build_test_coupon(planner, plan, test_crop, masks, grid_image, regions)
+    else:
+        image = planner.geometry_preview(masks, regions) if regions is not None else grid_image
+    try:
+        write(masks, image, regions)
+    except AssertionError:
+        if not follow_edges or regions is None:
+            raise
+        progress("Using the grid outline after a mesh validation check…")
+        regions = planner.top_geometry(plan, masks)
+        image = planner.geometry_preview(masks, regions) if regions is not None else grid_image
+        write(masks, image, regions)
+    return image
+
+
+def export_standalone(planner, budget, destination, *,
+                      progress: Callable[[str], None] = lambda _: None, test_crop=None, follow_edges=True):
+    """Write a portable multipart model using only the planner and mesh builder."""
+    destination = Path(destination).resolve()
+    plan = planner.choose(budget)
+    if test_crop is not None and not planner.has_protected_top(plan):
+        raise ValueError("A comparison needs a protected detail and a filament-change cap that allows contrast.")
+    with TemporaryDirectory(prefix=".filament-budget-", dir=destination.parent) as temporary:
+        project = Path(temporary) / "candidate.3mf"
+
+        def write(masks, image, regions):
+            build_portable_project(project, destination.stem, masks, image, planner.palette, regions, plan.changes)
+
+        image = write_artwork(planner, plan, write, progress, test_crop=test_crop, follow_edges=follow_edges)
+        project.replace(destination)
+    return plan, image, BACKING_LAYER_COUNT + ART_LAYER_COUNT, plan.changes
+
+
 def export_verified(planner, budget, destination, profile, slicer, slots=None,
                     progress: Callable[[str], None] = lambda _: None, *, test_crop=None, follow_edges=True):
     title = Path(destination).stem
@@ -273,7 +365,6 @@ def export_verified(planner, budget, destination, profile, slicer, slots=None,
         settings["filament_colour"][filament.slot - 1] = filament.color
     if not slicer:
         raise ValueError("Could not find the OrcaSlicer command-line program.")
-    follow_edges = follow_edges and test_crop is None
     estimate_cap = min(budget, planner.max_estimate)
     keep_protection = test_crop is not None or planner.has_protected_top(planner.choose(estimate_cap))
     for attempt in range(4):
@@ -284,18 +375,6 @@ def export_verified(planner, budget, destination, profile, slicer, slots=None,
         plan = planner.choose(estimate_cap)
         if keep_protection and not planner.has_protected_top(plan):
             raise ValueError("No protected print passed this filament-change cap. Try a higher cap.")
-        progress(f"Building artwork with {plan.changes} estimated changes…")
-        masks, image = planner.render(plan)
-        grid_image = image
-        if follow_edges:
-            progress("Following edges in the source image…")
-        top_regions = planner.top_geometry(plan, masks, follow_edges=follow_edges)
-        if test_crop is not None:
-            from print_coupon import build_test_coupon
-
-            masks, image, top_regions = build_test_coupon(planner, plan, test_crop, masks, image, top_regions)
-        elif top_regions is not None:
-            image = planner.geometry_preview(masks, top_regions)
         # The variable-width walls retain the narrow letter strokes and
         # their openings in the sliced detail geometry.
         print_settings = settings | {"wall_generator": "arachne"} if planner.has_protected_top(plan) else settings
@@ -303,15 +382,11 @@ def export_verified(planner, budget, destination, profile, slicer, slots=None,
         with TemporaryDirectory(prefix=".filament-budget-", dir=destination.parent) as temporary:
             folder = Path(temporary)
             project = folder / "candidate.3mf"
-            try:
-                build_project(project, title, masks, image, print_settings, origin, application, slots, top_regions, palette=palette)
-            except AssertionError:
-                if not follow_edges or top_regions is None:
-                    raise
-                progress("Using the grid outline after a mesh validation check…")
-                top_regions = planner.top_geometry(plan, masks)
-                image = planner.geometry_preview(masks, top_regions) if top_regions else grid_image
-                build_project(project, title, masks, image, print_settings, origin, application, slots, top_regions, palette=palette)
+
+            def write(masks, image, regions):
+                build_project(project, title, masks, image, print_settings, origin, application, slots, regions, palette=palette)
+
+            image = write_artwork(planner, plan, write, progress, test_crop=test_crop, follow_edges=follow_edges)
             progress("Slicing to verify the filament-change count…")
             layers, changes = verify_slice(project, folder, slicer)
             if changes <= budget:

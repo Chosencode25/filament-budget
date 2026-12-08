@@ -13,15 +13,24 @@ from PIL import Image, ImageCms
 from filament_palette import DEFAULT_PALETTE
 from planner import BudgetPlanner, load_image
 from print_coupon import ALBUM_TEST_CROP, validate_test_crop
-from slicer_project import default_slicer, export_verified, profile_palette
+from slicer_project import default_slicer, export_standalone, export_verified, profile_palette
 
 
 DEFAULT_PROFILE = Path(__file__).resolve().with_name("kobra-s1-profile.3mf")
 APP_ERRORS = (OSError, ValueError, Image.DecompressionBombError, ImageCms.PyCMSError, subprocess.SubprocessError)
 
 
-def load_filaments(path, slots=None):
-    return profile_palette(path, slots, reference=path.resolve() == DEFAULT_PROFILE.resolve())
+def load_filaments(path, slots=None, *, standalone=False):
+    reference = path.resolve() == DEFAULT_PROFILE.resolve()
+    if standalone and reference and slots is None:
+        return DEFAULT_PALETTE, DEFAULT_PALETTE.filaments
+    return profile_palette(path, slots, reference=reference, allow_portable=standalone)
+
+
+def export_artwork(planner, budget, path, profile, slicer, *, standalone, **options):
+    if standalone:
+        return export_standalone(planner, budget, path, **options)
+    return export_verified(planner, budget, path, profile, slicer, **options)
 
 
 def validate_destination(destination, sources):
@@ -41,11 +50,15 @@ def budget_value(text):
     return value
 
 
-def run_window(args):
+def run_window(args, *, standalone=False):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
     from PIL import ImageTk
+
+    count_label = "estimated" if standalone else "verified"
+    layer_label = "planned layers" if standalone else "layers"
+    export_label = "Export 3MF…" if standalone else "Verify and export 3MF…"
 
     class BudgetWindow:
         def __init__(self, root):
@@ -54,7 +67,7 @@ def run_window(args):
             self.planner = None
             self.active = False
             self.profile = args.profile
-            self.slicer = args.slicer
+            self.slicer = getattr(args, "slicer", None)
             self.messages = Queue()
             self.photos = {}
             self.detail_source = None
@@ -62,11 +75,11 @@ def run_window(args):
             self.available_filaments = DEFAULT_PALETTE.filaments
             self.profile_error = ""
             try:
-                self.palette, self.available_filaments = load_filaments(self.profile, args.slots)
+                self.palette, self.available_filaments = load_filaments(self.profile, args.slots, standalone=standalone)
             except APP_ERRORS as error:
                 self.profile_error = str(error)
 
-            root.title("Filament Budget")
+            root.title("Filament Budget — Standalone" if standalone else "Filament Budget")
             root.minsize(700, 505)
             panel = ttk.Frame(root, padding=(18, 14))
             panel.grid(row=0, column=0, sticky="nsew")
@@ -82,7 +95,8 @@ def run_window(args):
             self.open_button.grid(row=0, column=0, sticky="w")
             self.file_name = ttk.Label(toolbar, text="Choose a PNG, JPEG, or other image")
             self.file_name.grid(row=0, column=1, sticky="w", padx=8)
-            self.profile_button = ttk.Button(toolbar, text="Printer profile…", command=self.open_profile)
+            self.profile_button = ttk.Button(toolbar, text="Import filament colors…" if standalone else "Printer profile…",
+                                             command=self.open_profile)
             self.profile_button.grid(row=0, column=2, sticky="e")
             self.filaments_button = ttk.Button(toolbar, text="Filaments & color map…", command=self.edit_filaments)
             self.filaments_button.grid(row=0, column=3, sticky="e", padx=(7, 0))
@@ -90,7 +104,8 @@ def run_window(args):
             controls = ttk.Frame(panel)
             controls.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 7))
             controls.columnconfigure(1, weight=1)
-            ttk.Label(controls, text="Maximum filament changes").grid(row=0, column=0, sticky="w")
+            budget_label = "Estimated change limit" if standalone else "Maximum filament changes"
+            ttk.Label(controls, text=budget_label).grid(row=0, column=0, sticky="w")
             self.slider_value = tk.DoubleVar(value=args.max_swaps)
             self.budget_text = tk.StringVar(value=str(args.max_swaps))
             self.slider = ttk.Scale(
@@ -126,13 +141,15 @@ def run_window(args):
             footer.columnconfigure(0, weight=1)
             self.status = ttk.Label(footer, text=self.profile_status(), wraplength=460)
             self.status.grid(row=0, column=0, sticky="w")
-            self.export_button = ttk.Button(footer, text="Verify and export 3MF…", command=self.export, state="disabled")
+            self.export_button = ttk.Button(footer, text=export_label, command=self.export, state="disabled")
             self.export_button.grid(row=0, column=1, sticky="e")
             root.after(80, self.check_export)
             if args.image:
                 self.load(args.image)
 
         def profile_status(self):
+            if standalone:
+                return "Portable 3MF  ·  Check the actual change count in your slicer"
             if not self.profile.is_file():
                 return "Choose a saved 3MF project with the four filament slots."
             if self.profile_error:
@@ -149,13 +166,14 @@ def run_window(args):
                 self.load(Path(chosen))
 
         def open_profile(self):
-            chosen = filedialog.askopenfilename(title="Open slicer profile", filetypes=[("3MF projects", "*.3mf")])
+            title = "Import filament colors" if standalone else "Open slicer profile"
+            chosen = filedialog.askopenfilename(title=title, filetypes=[("3MF files", "*.3mf")])
             if chosen:
                 path = Path(chosen)
                 try:
-                    palette, available = load_filaments(path)
+                    palette, available = load_filaments(path, standalone=standalone)
                 except APP_ERRORS as error:
-                    messagebox.showerror("Could not open printer profile", str(error))
+                    messagebox.showerror("Could not open 3MF", str(error))
                     return
                 self.profile, self.available_filaments, self.profile_error = path, available, ""
                 self.apply_filaments(palette)
@@ -211,7 +229,8 @@ def run_window(args):
         def update_ready(self):
             budget = self.current_budget()
             has_image = self.planner is not None and not self.active
-            ready = has_image and budget is not None and self.profile.is_file() and not self.profile_error
+            has_profile = standalone or (self.profile.is_file() and not self.profile_error)
+            ready = has_image and budget is not None and has_profile
             self.details_button.configure(state="normal" if has_image else "disabled")
             self.export_button.configure(state="normal" if ready else "disabled")
             can_test = ready and self.planner.has_protected_top(self.planner.choose(budget))
@@ -248,7 +267,7 @@ def run_window(args):
                 self.planner.set_detail_marks(self.detail_source, marks)
                 self.refresh()
 
-            self.open_editor(apply, marks=self.planner.detail_marks)
+            self.open_editor(apply, marks=self.planner.detail_marks, allow_line=not standalone)
 
         def edit_test(self):
             def apply(bounds):
@@ -263,7 +282,7 @@ def run_window(args):
                 return
             suffix = "comparison-test" if test_crop is not None else f"{budget}-swaps"
             selected = filedialog.asksaveasfilename(
-                title="Save verified 3MF", defaultextension=".3mf", filetypes=[("3MF projects", "*.3mf")],
+                title="Save 3MF", defaultextension=".3mf", filetypes=[("3MF files", "*.3mf")],
                 initialfile=f"{self.source.stem}-{suffix}.3mf",
             )
             if not selected:
@@ -283,8 +302,9 @@ def run_window(args):
 
             def worker():
                 try:
-                    result = export_verified(
+                    result = export_artwork(
                         planner, budget, path, profile, slicer,
+                        standalone=standalone,
                         progress=lambda message: self.messages.put(("progress", message)),
                         test_crop=test_crop, follow_edges=follow_edges,
                     )
@@ -310,16 +330,17 @@ def run_window(args):
                     self.active = False
                     self.set_controls("normal")
                     if kind == "error":
-                        self.status.configure(text="Export failed. No verified file was saved.")
+                        self.status.configure(text="Export failed.")
                         messagebox.showerror("Could not export 3MF", value)
                         continue
                     path, (plan, image, layers, changes) = value
                     if kind == "test":
-                        self.status.configure(text=f"Saved {path.name}  ·  {changes} verified changes  ·  Original on right in bed view")
+                        self.status.configure(text=f"Saved {path.name}  ·  {changes} {count_label} changes  ·  Original on right in bed view")
                         continue
                     self.draw(self.preview, image)
                     protected = self.protection_summary(plan)
-                    self.summary.configure(text=f"{self.planner.backing_name(plan)} backing  ·  {changes} verified changes  ·  {layers} layers{protected}")
+                    self.summary.configure(text=f"{self.planner.backing_name(plan)} backing  ·  "
+                                                f"{changes} {count_label} changes  ·  {layers} {layer_label}{protected}")
                     self.status.configure(text=f"Saved {path.name}  ·  Artwork prints face down")
             except Empty:
                 pass
@@ -330,8 +351,8 @@ def run_window(args):
     root.mainloop()
 
 
-def run_cli(args, progress: Callable[[str], None] = print):
-    palette, _ = load_filaments(args.profile, args.slots)
+def run_cli(args, progress: Callable[[str], None] = print, *, standalone=False):
+    palette, _ = load_filaments(args.profile, args.slots, standalone=standalone)
     planner = BudgetPlanner(args.image, palette)
     plan = planner.choose(args.max_swaps)
     if args.output:
@@ -340,11 +361,14 @@ def run_cli(args, progress: Callable[[str], None] = print):
     if args.preview:
         validate_destination(args.preview, (args.image, args.profile))
     if args.output:
-        plan, image, layers, actual = export_verified(
-            planner, args.max_swaps, args.output, args.profile, args.slicer, progress=progress,
+        plan, image, layers, changes = export_artwork(
+            planner, args.max_swaps, args.output, args.profile, getattr(args, "slicer", None),
+            standalone=standalone, progress=progress,
             test_crop=args.test_crop, follow_edges=not args.grid_edges,
         )
-        print(f"Saved {args.output} with {actual} verified changes across {layers} layers.")
+        count_label = "estimated" if standalone else "verified"
+        layer_label = "planned layers" if standalone else "layers"
+        print(f"Saved {args.output} with {changes} {count_label} changes across {layers} {layer_label}.")
     else:
         image = planner.preview(plan)
         print(f"{planner.backing_name(plan)} backing, {plan.changes} estimated changes.")
@@ -353,17 +377,21 @@ def run_cli(args, progress: Callable[[str], None] = print):
         print(f"Saved preview to {args.preview}.")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, standalone=False):
+    description = "Preview artwork and export portable 3MF models." if standalone else __doc__
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--image", type=Path, help="source image to open")
-    parser.add_argument("--max-swaps", type=budget_value, default=9, help="total filament-change cap (default 9)")
-    parser.add_argument("--output", type=Path, help="save a verified slicer project without opening the window")
+    parser.add_argument("--max-swaps", type=budget_value, default=9,
+                        help=f"{'estimated' if standalone else 'total'} filament-change cap (default 9)")
+    parser.add_argument("--output", type=Path, help="save a 3MF without opening the window")
     parser.add_argument("--preview", type=Path, help="save the predicted image as a PNG")
     parser.add_argument("--test-crop", type=float, nargs=4, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
                         help="export a same-scale comparison using crop coordinates in millimeters")
     parser.add_argument("--grid-edges", action="store_true", help="keep the original grid outlines for full-size export")
-    parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help="existing 3MF slicer project with four filament presets")
-    parser.add_argument("--slicer", default=default_slicer(), help="path to the OrcaSlicer executable")
+    profile_help = "3MF file to import filament colors from" if standalone else "3MF slicer project with four filament presets"
+    parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help=profile_help)
+    if not standalone:
+        parser.add_argument("--slicer", default=default_slicer(), help="path to the OrcaSlicer executable")
     parser.add_argument("--slots", type=int, nargs=4, metavar=("SLOT1", "SLOT2", "SLOT3", "SLOT4"),
                         help="use these four slots from the printer project")
     args = parser.parse_args()
@@ -373,9 +401,9 @@ def main():
         parser.error("--test-crop requires --image and --output")
     try:
         if args.output or args.preview:
-            run_cli(args)
+            run_cli(args, standalone=standalone)
         else:
-            run_window(args)
+            run_window(args, standalone=standalone)
     except (AssertionError, RuntimeError, *APP_ERRORS) as error:
         parser.exit(1, f"{parser.prog}: {error or 'the print could not be verified'}\n")
 
