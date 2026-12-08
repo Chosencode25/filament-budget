@@ -1,0 +1,137 @@
+"""Generate the ordered layer recipes for a selected set of four filaments."""
+
+from dataclasses import asdict, dataclass
+from functools import cache
+from itertools import product
+import json
+from math import isfinite
+from pathlib import Path
+import re
+
+import numpy as np
+
+from color_math import linear_to_srgb, srgb_to_lab, srgb_to_linear
+from print_dimensions import FIRST_LAYER_MM, LAYER_MM
+
+
+DEFAULT_SLOTS = (1, 4, 3, 2)
+DEFAULT_SHOW_THROUGH = 18.0
+HEX_COLOR = re.compile(r"#[0-9a-f]{6}", re.IGNORECASE)
+RECIPES = np.array([(base, bottom, middle, top) for base, top, middle, bottom
+                    in product((0, 3), range(4), range(4), range(4))], dtype=np.uint8)
+
+
+@dataclass(frozen=True)
+class Filament:
+    slot: int
+    name: str
+    color: str
+    show_through: float = DEFAULT_SHOW_THROUGH
+
+    def __post_init__(self):
+        if type(self.slot) is not int or self.slot < 1:
+            raise ValueError("Choose a positive slicer slot number.")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("Enter a name for each filament.")
+        if not isinstance(self.color, str) or not HEX_COLOR.fullmatch(self.color):
+            raise ValueError("Choose a valid RGB color for each filament.")
+        if not isfinite(self.show_through) or not 0 <= self.show_through <= 100:
+            raise ValueError("Show-through must be between 0 and 100 percent.")
+
+
+def rgb_colors(colors):
+    return np.array([tuple(bytes.fromhex(color[1:])) for color in colors], dtype=np.uint8)
+
+
+@dataclass(frozen=True)
+class FilamentPalette:
+    filaments: tuple
+    calibrated: bool = False
+
+    def __post_init__(self):
+        if len(self.filaments) != 4 or len(set(self.slots)) != 4:
+            raise ValueError("Select four distinct slicer slots.")
+        if self.calibrated:
+            for filament, reference in zip(self.filaments, CALIBRATED_FILAMENTS, strict=True):
+                if (filament.color.upper(), filament.show_through) != (reference.color, reference.show_through):
+                    raise ValueError("The measured map belongs to the original filament set.")
+
+    @classmethod
+    def custom(cls, filaments):
+        filaments = tuple(filaments)
+        if len(filaments) != 4:
+            raise ValueError("Select four distinct slicer slots.")
+        lightness = srgb_to_lab(rgb_colors(f.color for f in filaments))[:, 0]
+        order = np.argsort(-lightness, kind="stable")
+        # Recipes expect the lightest and darkest backing in positions 0 and 3.
+        return cls(tuple(filaments[index] for index in order))
+
+    @property
+    def slots(self):
+        return tuple(filament.slot for filament in self.filaments)
+
+    @property
+    def names(self):
+        return tuple(filament.name for filament in self.filaments)
+
+    def encode(self):
+        return json.dumps({"version": 1, "filaments": [asdict(f) for f in self.filaments],
+                           "calibrated": self.calibrated})
+
+    @classmethod
+    def decode(cls, document):
+        try:
+            values = json.loads(document)
+            if values["version"] != 1:
+                raise ValueError("Unknown palette format")
+            filaments = tuple(Filament(**entry) for entry in values["filaments"])
+            if values.get("calibrated", False):
+                return cls(filaments, calibrated=True)
+            return cls.custom(filaments)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("The project contains an invalid four-filament map.") from error
+
+
+CALIBRATED_FILAMENTS = (
+    Filament(1, "White", "#EFF0F1"),
+    Filament(4, "Interstellar Violet", "#37077A"),
+    Filament(3, "Blue", "#003594"),
+    Filament(2, "Black", "#212721"),
+)
+DEFAULT_PALETTE = FilamentPalette(CALIBRATED_FILAMENTS, calibrated=True)
+
+
+@cache
+def calibrated_map():
+    lookup = json.loads(Path(__file__).with_name("calibrated-palette.json").read_text())
+    return rgb_colors(lookup["white" if base == 0 else "black"][top][middle][bottom]
+                      for base, bottom, middle, top in RECIPES)
+
+
+def generate_map(palette):
+    face_thickness = FIRST_LAYER_MM / LAYER_MM
+    if palette.calibrated:
+        return calibrated_face_map(face_thickness)
+    solid = srgb_to_linear(rgb_colors(p.color for p in palette.filaments))
+    show_through = np.array([p.show_through / 100 for p in palette.filaments])[:, None]
+    result = solid[RECIPES[:, 0]]
+    for layer in range(1, 4):
+        material = RECIPES[:, layer]
+        weight = show_through[material] ** (face_thickness if layer == 3 else 1.0)
+        result = solid[material] * (1 - weight) + result * weight
+    return linear_to_srgb(result)
+
+
+@cache
+def calibrated_face_map(face_thickness):
+    if face_thickness == 1:
+        return calibrated_map()
+    optics = json.loads(Path(__file__).with_name("calibrated-optics.json").read_text())
+    returned = np.asarray(optics["return_linear_rgb"])
+    reflected = np.asarray(optics["reflection_linear_rgb"])
+    opaque = np.divide(reflected, 1 - returned, out=np.zeros_like(reflected), where=returned < 1)
+    face = RECIPES[:, -1]
+    # The original map already includes one 0.08 mm pass. Apply the fitted
+    # optical model to the remaining thickness in front of that stack.
+    extra_return = returned[face] ** (face_thickness - 1)
+    return linear_to_srgb(srgb_to_linear(calibrated_map()) * extra_return + opaque[face] * (1 - extra_return))

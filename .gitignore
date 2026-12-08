@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+*.gcode
+*.3mf
+!kobra-s1-profile.3mf
+.filament-budget-*/

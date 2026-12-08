@@ -1,0 +1,238 @@
+"""Replace supported grid stair-steps with shared, printable straight edges."""
+
+from collections import defaultdict
+from math import ceil, hypot
+
+import numpy as np
+from shapely import STRtree, box, get_parts, intersects_xy, polygonize, union_all
+from shapely.errors import GEOSException
+from shapely.geometry import LineString, MultiPoint
+
+from cover_strokes import PRECISION_MM, grid_polygons
+from planner import fitted_image_size
+
+
+MAX_MOVE = 0.40
+MIN_LENGTH = 2.0
+SAMPLE_SPACING = 0.20
+MAX_GAP = 0.50
+MIN_CONTRAST = 12.0
+MAX_SLOPE = 0.55
+
+
+class SourceEdges:
+    def __init__(self, image, width, grid_side):
+        self.pixels = np.asarray(image)
+        fitted = np.array(fitted_image_size(image.size, grid_side))
+        self.origin = np.round((grid_side - fitted) / 2) * (width / grid_side)
+        self.pixels_per_mm = np.array(image.size) / (fitted * (width / grid_side))
+        self.probe = max(0.12, 0.55 / min(self.pixels_per_mm))
+
+    def sample(self, points):
+        positions = (points - self.origin) * self.pixels_per_mm - 0.5
+        height, width = self.pixels.shape[:2]
+        bounds = np.array((width - 1, height - 1))
+        valid = ((positions >= 0) & (positions <= bounds)).all(axis=-1)
+        positions = np.clip(positions, 0, bounds)
+        lower = positions.astype(np.intp)
+        upper = np.minimum(lower + 1, bounds)
+        x, y = np.moveaxis(lower, -1, 0)
+        next_x, next_y = np.moveaxis(upper, -1, 0)
+        dx, dy = np.moveaxis((positions - lower)[..., None], -2, 0)
+        near = self.pixels[y, x] * (1 - dx) + self.pixels[y, next_x] * dx
+        far = self.pixels[next_y, x] * (1 - dx) + self.pixels[next_y, next_x] * dx
+        return np.where(valid[..., None], near * (1 - dy) + far * dy, np.nan)
+
+    def supports(self, start, end, *, corner_arm=False):
+        length = hypot(*(end - start))
+        tangent = (end - start) / length
+        normal = np.array((-tangent[1], tangent[0]))
+        count = 2 if corner_arm else max(2, ceil(length / SAMPLE_SPACING))
+        fractions = (np.arange(count) + 0.5) / count
+        offsets = np.linspace(-MAX_MOVE, MAX_MOVE, 9)
+        samples = start + fractions[:, None, None] * (end - start) + offsets[None, :, None] * normal
+        cross = self.sample(samples + normal * self.probe) - self.sample(samples - normal * self.probe)
+        along = self.sample(samples + tangent * self.probe) - self.sample(samples - tangent * self.probe)
+        contrast = np.linalg.norm(cross, axis=-1) / np.sqrt(3)
+        drift = np.linalg.norm(along, axis=-1) / np.sqrt(3)
+        valid = (contrast >= MIN_CONTRAST) & (drift <= MAX_SLOPE * contrast)
+        # Pick the strongest compatible edge at each station. A stable offset
+        # accepts a shifted straight edge, but rejects drifting or parallel ones.
+        best = np.where(valid, contrast, -np.inf).argmax(axis=1)
+        rows = np.arange(count)
+        supported = valid[rows, best]
+        if supported.mean() < 0.9:
+            return False
+        selected = offsets[best]
+        supported &= np.abs(selected - np.median(selected[supported])) <= (0.17 if corner_arm else 0.22)
+        if supported.mean() < 0.9:
+            return False
+        contrast_direction = cross[rows, best]
+        reference = np.median(contrast_direction[supported], axis=0)
+        supported &= (contrast_direction @ reference) > 0
+        gap = np.diff(np.flatnonzero(np.r_[True, supported, True])).max() - 1
+        return supported.mean() >= 0.9 and gap * length / count <= MAX_GAP
+
+
+def shared_edges(labels):
+    edges, pairs = [], []
+    for y, x in zip(*np.nonzero(labels[:, :-1] != labels[:, 1:]), strict=True):
+        edges.append(((x + 1, y), (x + 1, y + 1)))
+        pairs.append(tuple(sorted((labels[y, x], labels[y, x + 1]))))
+    for y, x in zip(*np.nonzero(labels[:-1] != labels[1:]), strict=True):
+        edges.append(((x, y + 1), (x + 1, y + 1)))
+        pairs.append(tuple(sorted((labels[y, x], labels[y + 1, x]))))
+    return edges, pairs
+
+
+def boundary_chains(edges, pairs, side):
+    incident = defaultdict(list)
+    for index, (a, b) in enumerate(edges):
+        incident[a].append(index)
+        incident[b].append(index)
+    anchors = {point for point, links in incident.items() if len(links) != 2
+               or pairs[links[0]] != pairs[links[-1]] or any(value in (0, side) for value in point)}
+    visited = set()
+
+    def walk(point, edge):
+        points, indexes = [point], []
+        while edge not in visited:
+            visited.add(edge)
+            indexes.append(edge)
+            a, b = edges[edge]
+            point = b if point == a else a
+            points.append(point)
+            if point in anchors:
+                break
+            edge = next(link for link in incident[point] if link != edge)
+        return points, indexes
+
+    for point in sorted(anchors):
+        for edge in incident[point]:
+            if edge not in visited:
+                yield walk(point, edge)
+    for edge, (point, _) in enumerate(edges):
+        if edge not in visited:
+            yield walk(point, edge)
+
+
+def polygon_parts(shape):
+    return [part for part in get_parts(shape) if part.geom_type == "Polygon" and not part.is_empty]
+
+
+def topology(shape):
+    return sorted(len(part.interiors) for part in polygon_parts(shape))
+
+
+def crosses_other_edges(sweep, line, anchors, indexes, lines, tree, previous):
+    affected = union_all((sweep, line), grid_size=PRECISION_MM)
+    excluded = set(indexes)
+    nearby = [lines[index] for index in tree.query(affected, predicate="intersects") if index not in excluded]
+    left, top, right, bottom = affected.bounds
+    nearby.extend(shape for (x1, y1, x2, y2), shape in previous if x1 <= right and x2 >= left and y1 <= bottom and y2 >= top)
+    return any(not affected.intersection(other).difference(anchors).is_empty for other in nearby)
+
+
+def exchange_strip(first, second, strip):
+    slices = tuple(union_all(polygon_parts(region.intersection(strip, grid_size=PRECISION_MM)), grid_size=PRECISION_MM)
+                   for region in (first, second))
+    if abs(sum(piece.area for piece in slices) - strip.area) > 1e-6:
+        return None
+    result = tuple(
+        region.difference(strip, grid_size=PRECISION_MM).union(piece, grid_size=PRECISION_MM)
+        for region, piece in zip((first, second), slices[::-1], strict=True)
+    )
+    if all(region.is_valid and topology(region) == topology(original)
+           for region, original in zip(result, (first, second), strict=True)):
+        return result
+    return None
+
+
+def straighten_chain(points, indexes, materials, regions, source, lines, tree, previous, locked):
+    start = 0
+    while start < len(indexes) - 2:
+        stop = min(start + 24, len(indexes))
+        for end in range(stop, start + 2, -1):
+            vertices = points[start:end + 1]
+            origin, target = vertices[0], vertices[-1]
+            dx, dy = target - origin
+            length = hypot(dx, dy)
+            if not dx or not dy or length < MIN_LENGTH:
+                continue
+            x, y = (vertices - origin).T
+            if np.max(np.abs(dx * y - dy * x)) > MAX_MOVE * length + 1e-9:
+                continue
+            if (np.any(np.diff(x) * dx < 0) or np.any(np.diff(y) * dy < 0)
+                    or not source.supports(origin, target)):
+                continue
+            moves = np.diff(vertices, axis=0)
+            turns = np.flatnonzero(np.any(moves[:-1] != moves[1:], axis=1)) + 1
+            if any(source.supports(vertices[i - 1], vertices[i], corner_arm=True)
+                   and source.supports(vertices[i], vertices[i + 1], corner_arm=True) for i in turns):
+                continue
+            line = LineString((origin, target))
+            if locked is not None and line.intersects(locked):
+                continue
+            network = union_all((LineString(vertices), line), grid_size=PRECISION_MM)
+            strip = union_all(get_parts(polygonize(get_parts(network))), grid_size=PRECISION_MM)
+            if strip.is_empty or (locked is not None and strip.intersects(locked)):
+                continue
+            anchors = MultiPoint((origin, target))
+            if crosses_other_edges(strip, line, anchors, indexes[start:end], lines, tree, previous):
+                continue
+            first, second = (regions[material] for material in materials)
+            replacement = exchange_strip(first, second, strip)
+            if replacement is None:
+                continue
+            for material, region in zip(materials, replacement, strict=True):
+                regions[material] = region
+            previous.append((strip.bounds, strip))
+            start = end
+            break
+        else:
+            start += 1
+
+
+def follow_source_edges(labels, image, width, locked=None):
+    edges, pairs = shared_edges(labels)
+    if not edges:
+        return None
+    cell = width / labels.shape[0]
+    lines = [LineString(np.array(edge) * cell) for edge in edges]
+    tree = STRtree(lines)
+    source = SourceEdges(image, width, labels.shape[0])
+    previous = []
+    try:
+        regions = {int(material): grid_polygons(labels, material, width) for material in np.unique(labels)}
+        for points, indexes in boundary_chains(edges, pairs, labels.shape[0]):
+            if len(indexes) >= 3:
+                straighten_chain(np.array(points) * cell, indexes, pairs[indexes[0]], regions,
+                                 source, lines, tree, previous, locked)
+        if previous:
+            # Strip overlays insert collinear vertices at every former grid
+            # step. Remove those exact subdivisions before triangulation.
+            regions = {material: region.simplify(0) for material, region in regions.items()}
+            canvas = box(0, 0, width, width)
+            combined = union_all(list(regions.values()), grid_size=PRECISION_MM)
+            if (abs(sum(region.area for region in regions.values()) - canvas.area) <= 0.001
+                    and combined.symmetric_difference(canvas, grid_size=PRECISION_MM).area <= 0.001):
+                return regions
+    except GEOSException:
+        # A precision or overlay failure leaves the verified grid geometry usable.
+        return None
+    return None
+
+
+def surface_labels(top, regions, width, preview_side=480):
+    centers = (np.arange(preview_side) + 0.5) * width / preview_side
+    indices = np.floor(centers * top.shape[0] / width).astype(np.intp)
+    labels = top[np.ix_(indices, indices)].copy()
+    for material, polygons in regions:
+        for area in polygons:
+            left, top_edge, right, bottom = area.bounds
+            x = np.flatnonzero((centers >= left) & (centers <= right))
+            y = np.flatnonzero((centers >= top_edge) & (centers <= bottom))
+            hit = intersects_xy(area, centers[x][None, :], centers[y][:, None])
+            row, column = np.nonzero(hit)
+            labels[y[row], x[column]] = material
+    return labels, indices

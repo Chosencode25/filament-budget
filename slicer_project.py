@@ -1,0 +1,323 @@
+"""Write and locally verify a multipart slicer project."""
+
+from collections.abc import Callable
+from dataclasses import replace
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+from xml.etree import ElementTree as ET
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
+
+import numpy as np
+from PIL import Image
+
+from mesh import make_face_mesh, make_mesh, verify_mesh
+from filament_palette import DEFAULT_PALETTE, DEFAULT_SLOTS, HEX_COLOR, Filament, FilamentPalette
+from planner import WIDTH_MM
+from print_dimensions import ART_LAYER_COUNT, BACKING_LAYER_COUNT, FIRST_LAYER_LINE_WIDTH_MM, FIRST_LAYER_MM, LAYER_MM
+
+
+CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+PRODUCTION = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
+RELATIONSHIPS = "http://schemas.openxmlformats.org/package/2006/relationships"
+CONTENT_TYPES = "http://schemas.openxmlformats.org/package/2006/content-types"
+MODEL_RELATIONSHIP = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"
+THUMBNAIL_RELATIONSHIP = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"
+MODEL_CONTENT_TYPE = "application/vnd.ms-package.3dmanufacturing-3dmodel+xml"
+CONFIG = "Metadata/project_settings.config"
+MODEL_PATH = "3D/3dmodel.model"
+PART_PATH = "3D/Objects/artwork.model"
+PREVIEW_PATH = "Metadata/plate_1.png"
+PALETTE_CONFIG = "Metadata/filament_budget_palette.config"
+SWAP_COUNT = re.compile(r"^;\s*total filament change(?:\s+times)?\s*[:=]\s*(\d+)\s*$", re.IGNORECASE)
+LAYER_COUNT = re.compile(r"^;\s*total layer number\s*[:=]\s*(\d+)\s*$", re.IGNORECASE)
+FILAMENT_LIST = re.compile(r"^;\s*filament:\s*(\d+(?:\s*,\s*\d+)*)\s*$", re.IGNORECASE)
+
+
+def default_slicer():
+    app = Path("/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer")
+    return shutil.which("orca-slicer") or (str(app) if app.is_file() else None)
+
+
+def load_profile(path, slots):
+    try:
+        with ZipFile(path) as project:
+            settings = json.loads(project.read(CONFIG))
+            source_model = ET.fromstring(project.read(MODEL_PATH))
+    except (BadZipFile, KeyError, json.JSONDecodeError, ET.ParseError) as error:
+        raise ValueError("Choose a 3MF slicer project saved with your printer and four filament presets.") from error
+    application = source_model.findtext(f"{core('metadata')}[@name='Application']")
+
+    if len(set(slots)) != 4 or min(slots) < 1:
+        raise ValueError("Enter four distinct positive slicer filament slots.")
+    if len(settings.get("filament_colour", [])) < max(slots):
+        raise ValueError("The selected project does not have enough configured filaments.")
+    if not settings.get("printer_model"):
+        raise ValueError("The selected project does not contain a printer profile.")
+    area = settings.get("printable_area", [])
+    try:
+        points = [tuple(float(value) for value in point.split("x")) for point in area]
+        xs, ys = zip(*points, strict=True)
+    except (TypeError, ValueError) as error:
+        raise ValueError("The selected profile does not describe a printable bed.") from error
+    if min(max(xs) - min(xs), max(ys) - min(ys)) < WIDTH_MM:
+        raise ValueError(f"The print needs an area at least {WIDTH_MM} mm wide and deep.")
+    origin = ((min(xs) + max(xs) - WIDTH_MM) / 2, (min(ys) + max(ys) - WIDTH_MM) / 2)
+
+    settings.update(
+        {
+            "layer_height": str(LAYER_MM),
+            "initial_layer_print_height": f"{FIRST_LAYER_MM:.2f}",
+            "sparse_infill_density": "100%",
+            "sparse_infill_pattern": "rectilinear",
+            "enable_support": "0",
+            "print_sequence": "by layer",
+        }
+    )
+    diameters = settings.get("nozzle_diameter")
+    if isinstance(diameters, (str, int, float)):
+        diameters = [diameters]
+    try:
+        if diameters and all(float(value) == 0.4 for value in diameters):
+            settings["initial_layer_line_width"] = f"{FIRST_LAYER_LINE_WIDTH_MM:.2f}"
+    except (TypeError, ValueError):
+        # Keep the imported width when the nozzle size is unavailable.
+        pass
+    return settings, origin, application
+
+
+def profile_palette(path, slots=None, *, reference=False):
+    settings, _, _ = load_profile(path, slots or DEFAULT_SLOTS)
+    types = settings.get("filament_type", [])
+    available = []
+    for index, color in enumerate(settings["filament_colour"]):
+        kind = types[index] if index < len(types) and types[index] else "Filament"
+        color = color[:7] if isinstance(color, str) else ""
+        available.append(Filament(index + 1, f"{kind} {index + 1}", color if HEX_COLOR.fullmatch(color) else "#808080"))
+    with ZipFile(path) as project:
+        if slots is None and PALETTE_CONFIG in project.namelist():
+            palette = FilamentPalette.decode(project.read(PALETTE_CONFIG))
+            if max(palette.slots) > len(available):
+                raise ValueError("The saved color map refers to a missing slicer slot.")
+            return palette, tuple(available)
+    if reference and tuple(slots or DEFAULT_SLOTS) == DEFAULT_SLOTS:
+        return DEFAULT_PALETTE, tuple(available)
+    return FilamentPalette.custom(available[slot - 1] for slot in (slots or DEFAULT_SLOTS)), tuple(available)
+
+
+def core(name):
+    return f"{{{CORE}}}{name}"
+
+
+def production(name):
+    return f"{{{PRODUCTION}}}{name}"
+
+
+def add_mesh(resources, number, name, vertices, triangles):
+    obj = ET.SubElement(
+        resources, core("object"),
+        {"id": str(number), "type": "model", "name": name, production("UUID"): str(uuid4())},
+    )
+    mesh = ET.SubElement(obj, core("mesh"))
+    vertex_list = ET.SubElement(mesh, core("vertices"))
+    for x, y, z in vertices:
+        ET.SubElement(vertex_list, core("vertex"), x=f"{x:.3f}", y=f"{y:.3f}", z=f"{z:.3f}")
+    triangle_list = ET.SubElement(mesh, core("triangles"))
+    for a, b, c in triangles:
+        ET.SubElement(triangle_list, core("triangle"), v1=str(a), v2=str(b), v3=str(c))
+
+
+def build_project(destination, title, layers, image, profile, origin, application, slots, top_regions=None, *, palette=None):
+    ET.register_namespace("", CORE)
+    ET.register_namespace("p", PRODUCTION)
+    model = ET.Element(
+        core("model"), {"unit": "millimeter", "xmlns:BambuStudio": "http://schemas.bambulab.com/package/2021",
+                        "requiredextensions": "p"},
+    )
+    if application:
+        ET.SubElement(model, core("metadata"), name="Application").text = application
+    ET.SubElement(model, core("metadata"), name="BambuStudio:3mfVersion").text = "1"
+    ET.SubElement(model, core("metadata"), name="Title").text = title
+    resources = ET.SubElement(model, core("resources"))
+    assembly_id = "9" if top_regions else "5"
+    assembly = ET.SubElement(
+        resources, core("object"), {"id": assembly_id, "type": "model", production("UUID"): str(uuid4())},
+    )
+    components = ET.SubElement(assembly, core("components"))
+    build = ET.SubElement(model, core("build"), {production("UUID"): str(uuid4())})
+    transform = f"1 0 0 0 1 0 0 0 1 {origin[0]:g} {origin[1]:g} 0"
+    ET.SubElement(
+        build, core("item"),
+        {"objectid": assembly_id, "transform": transform, "printable": "1", production("UUID"): str(uuid4())},
+    )
+
+    geometry = ET.Element(core("model"), unit="millimeter")
+    meshes = ET.SubElement(geometry, core("resources"))
+    settings = ET.Element("config")
+    obj = ET.SubElement(settings, "object", id=assembly_id)
+    ET.SubElement(obj, "metadata", key="name", value=title)
+    def add_part(number, name, slot, vertices, triangles):
+        add_mesh(meshes, number, name, vertices, triangles)
+        ET.SubElement(
+            components, core("component"),
+            {production("path"): "/" + PART_PATH, "objectid": str(number), production("UUID"): str(uuid4())},
+        )
+        part = ET.SubElement(obj, "part", id=str(number), subtype="normal_part")
+        ET.SubElement(part, "metadata", key="name", value=name)
+        ET.SubElement(part, "metadata", key="extruder", value=str(slot))
+
+    names = (palette or DEFAULT_PALETTE).names
+    # The planner keeps recipes in viewing order, from backing to face.
+    # Reverse the stack and mirror the artwork for a face-down build.
+    voxels = layers[::-1, ::-1, ::-1].transpose(1, 0, 2)
+    for material, slot in enumerate(slots):
+        occupied = voxels == material
+        if top_regions:
+            occupied[:, :, 0] = False
+        if occupied.any():
+            vertices, triangles = make_mesh(occupied)
+            verify_mesh(vertices, triangles, occupied)
+            add_part(material + 1, names[material], slot, vertices, triangles)
+
+    for material, polygons in top_regions or ():
+        vertices, triangles = make_face_mesh(polygons)
+        add_part(material + 5, f"{names[material]} artwork face", slots[material], vertices, triangles)
+
+    plate = ET.SubElement(settings, "plate")
+    ET.SubElement(plate, "metadata", key="plater_id", value="1")
+    ET.SubElement(plate, "metadata", key="thumbnail_file", value=PREVIEW_PATH)
+    instance = ET.SubElement(plate, "model_instance")
+    ET.SubElement(instance, "metadata", key="object_id", value=assembly_id)
+    ET.SubElement(instance, "metadata", key="instance_id", value="0")
+    ET.SubElement(instance, "metadata", key="identify_id", value="1")
+    assemble = ET.SubElement(settings, "assemble")
+    ET.SubElement(assemble, "assemble_item", object_id=assembly_id, instance_id="0", transform=transform, offset="0 0 0")
+
+    types = ET.Element("Types", xmlns=CONTENT_TYPES)
+    for extension, content_type in (
+        ("rels", "application/vnd.openxmlformats-package.relationships+xml"),
+        ("model", MODEL_CONTENT_TYPE),
+        ("png", "image/png"),
+        ("config", "application/octet-stream"),
+    ):
+        ET.SubElement(types, "Default", Extension=extension, ContentType=content_type)
+    links = ET.Element("Relationships", xmlns=RELATIONSHIPS)
+    ET.SubElement(links, "Relationship", Target="/" + MODEL_PATH, Id="model", Type=MODEL_RELATIONSHIP)
+    ET.SubElement(links, "Relationship", Target="/" + PREVIEW_PATH, Id="thumbnail", Type=THUMBNAIL_RELATIONSHIP)
+    part_links = ET.Element("Relationships", xmlns=RELATIONSHIPS)
+    ET.SubElement(part_links, "Relationship", Target="/" + PART_PATH, Id="geometry", Type=MODEL_RELATIONSHIP)
+    thumbnail = BytesIO()
+    image.resize((320, 320), Image.Resampling.NEAREST).save(thumbnail, format="PNG")
+
+    with ZipFile(destination, "w", compression=ZIP_DEFLATED) as project:
+        for path, tree in (
+            ("[Content_Types].xml", types), ("_rels/.rels", links),
+            (MODEL_PATH, model), ("3D/_rels/3dmodel.model.rels", part_links),
+            (PART_PATH, geometry), ("Metadata/model_settings.config", settings),
+        ):
+            project.writestr(path, ET.tostring(tree, encoding="utf-8", xml_declaration=True))
+        project.writestr(CONFIG, json.dumps(profile))
+        project.writestr(PREVIEW_PATH, thumbnail.getvalue())
+        if palette is not None:
+            project.writestr(PALETTE_CONFIG, palette.encode())
+
+
+def verify_slice(project, folder, slicer):
+    output = folder / "slice"
+    output.mkdir()
+    command = [
+        str(slicer), "--datadir", str(folder / "slicer-data"), "--debug", "2",
+        "--slice", "1", "--outputdir", str(output), str(project),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
+    files = list(output.glob("*.gcode"))
+    if result.returncode or len(files) != 1:
+        detail = (result.stdout + result.stderr).strip().splitlines()
+        suffix = "\n" + "\n".join(detail[-4:]) if detail else ""
+        raise ValueError("OrcaSlicer could not verify this project." + suffix)
+    layer_count = changes = filaments = None
+    with files[0].open() as gcode:
+        for line in gcode:
+            if match := SWAP_COUNT.match(line):
+                changes = int(match[1])
+            if match := LAYER_COUNT.match(line):
+                layer_count = int(match[1])
+            if match := FILAMENT_LIST.match(line):
+                filaments = {int(slot) for slot in match[1].split(",")}
+            if layer_count is not None and changes is not None:
+                break
+    # OrcaSlicer omits the swap total on single-filament jobs. Require its
+    # explicit single-filament report before accepting an omitted total.
+    if changes is None and filaments is not None and len(filaments) == 1:
+        changes = 0
+    if layer_count != BACKING_LAYER_COUNT + ART_LAYER_COUNT or changes is None:
+        raise ValueError("OrcaSlicer did not report the expected layer count and actual filament changes.")
+    return layer_count, changes
+
+
+def export_verified(planner, budget, destination, profile, slicer, slots=None,
+                    progress: Callable[[str], None] = lambda _: None, *, test_crop=None, follow_edges=True):
+    title = Path(destination).stem
+    palette = planner.palette
+    slots = tuple(slots) if slots is not None else palette.slots
+    settings, origin, application = load_profile(profile, slots)
+    if palette.slots != slots:
+        remapped = tuple(replace(f, slot=slot) for f, slot in zip(palette.filaments, slots, strict=True))
+        palette = FilamentPalette(remapped, calibrated=palette.calibrated)
+    for filament in palette.filaments:
+        settings["filament_colour"][filament.slot - 1] = filament.color
+    if not slicer:
+        raise ValueError("Could not find the OrcaSlicer command-line program.")
+    follow_edges = follow_edges and test_crop is None
+    estimate_cap = min(budget, planner.max_estimate)
+    keep_protection = test_crop is not None or planner.has_protected_top(planner.choose(estimate_cap))
+    for attempt in range(4):
+        # Fall back quickly to the zero-change menu if the slicer repeatedly
+        # spends more swaps than the sequence estimate.
+        if attempt == 3:
+            estimate_cap = 0
+        plan = planner.choose(estimate_cap)
+        if keep_protection and not planner.has_protected_top(plan):
+            raise ValueError("No protected print passed this filament-change cap. Try a higher cap.")
+        progress(f"Building artwork with {plan.changes} estimated changes…")
+        masks, image = planner.render(plan)
+        grid_image = image
+        if follow_edges:
+            progress("Following edges in the source image…")
+        top_regions = planner.top_geometry(plan, masks, follow_edges=follow_edges)
+        if test_crop is not None:
+            from print_coupon import build_test_coupon
+
+            masks, image, top_regions = build_test_coupon(planner, plan, test_crop, masks, image, top_regions)
+        elif top_regions is not None:
+            image = planner.geometry_preview(masks, top_regions)
+        # The variable-width walls retain the narrow letter strokes and
+        # their openings in the sliced detail geometry.
+        print_settings = settings | {"wall_generator": "arachne"} if planner.has_protected_top(plan) else settings
+        destination = Path(destination).resolve()
+        with TemporaryDirectory(prefix=".filament-budget-", dir=destination.parent) as temporary:
+            folder = Path(temporary)
+            project = folder / "candidate.3mf"
+            try:
+                build_project(project, title, masks, image, print_settings, origin, application, slots, top_regions, palette=palette)
+            except AssertionError:
+                if not follow_edges or top_regions is None:
+                    raise
+                progress("Using the grid outline after a mesh validation check…")
+                top_regions = planner.top_geometry(plan, masks)
+                image = planner.geometry_preview(masks, top_regions) if top_regions else grid_image
+                build_project(project, title, masks, image, print_settings, origin, application, slots, top_regions, palette=palette)
+            progress("Slicing to verify the filament-change count…")
+            layers, changes = verify_slice(project, folder, slicer)
+            if changes <= budget:
+                project.replace(destination)
+                return plan, image, layers, changes
+        if plan.changes == 0:
+            break
+        estimate_cap = max(0, plan.changes - max(1, changes - budget))
+    raise ValueError("No candidate passed the selected filament-change cap.")
