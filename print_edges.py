@@ -9,7 +9,7 @@ from shapely.errors import GEOSException
 from shapely.geometry import LineString, MultiPoint
 
 from cover_strokes import PRECISION_MM, grid_polygons
-from planner import fitted_image_size
+from print_dimensions import fitted_image_size
 
 
 MAX_MOVE = 0.40
@@ -21,15 +21,13 @@ MAX_SLOPE = 0.55
 
 
 class SourceEdges:
-    def __init__(self, image, width, grid_side):
+    def __init__(self, image, width, depth):
         self.pixels = np.asarray(image)
-        fitted = np.array(fitted_image_size(image.size, grid_side))
-        self.origin = np.round((grid_side - fitted) / 2) * (width / grid_side)
-        self.pixels_per_mm = np.array(image.size) / (fitted * (width / grid_side))
+        self.pixels_per_mm = np.array(image.size) / (width, depth)
         self.probe = max(0.12, 0.55 / min(self.pixels_per_mm))
 
     def sample(self, points):
-        positions = (points - self.origin) * self.pixels_per_mm - 0.5
+        positions = points * self.pixels_per_mm - 0.5
         height, width = self.pixels.shape[:2]
         bounds = np.array((width - 1, height - 1))
         valid = ((positions >= 0) & (positions <= bounds)).all(axis=-1)
@@ -85,13 +83,13 @@ def shared_edges(labels):
     return edges, pairs
 
 
-def boundary_chains(edges, pairs, side):
+def boundary_chains(edges, pairs, width, height):
     incident = defaultdict(list)
     for index, (a, b) in enumerate(edges):
         incident[a].append(index)
         incident[b].append(index)
     anchors = {point for point, links in incident.items() if len(links) != 2
-               or pairs[links[0]] != pairs[links[-1]] or any(value in (0, side) for value in point)}
+               or pairs[links[0]] != pairs[links[-1]] or point[0] in (0, width) or point[1] in (0, height)}
     visited = set()
 
     def walk(point, edge):
@@ -193,18 +191,20 @@ def straighten_chain(points, indexes, materials, regions, source, lines, tree, p
             start += 1
 
 
-def follow_source_edges(labels, image, width, locked=None):
+def follow_source_edges(labels, image, width, locked=None, *, depth=None):
     edges, pairs = shared_edges(labels)
     if not edges:
         return None
-    cell = width / labels.shape[0]
+    rows, columns = labels.shape
+    depth = width * rows / columns if depth is None else depth
+    cell = (width / columns, depth / rows)
     lines = [LineString(np.array(edge) * cell) for edge in edges]
     tree = STRtree(lines)
-    source = SourceEdges(image, width, labels.shape[0])
+    source = SourceEdges(image, width, depth)
     previous = []
     try:
-        regions = {int(material): grid_polygons(labels, material, width) for material in np.unique(labels)}
-        for points, indexes in boundary_chains(edges, pairs, labels.shape[0]):
+        regions = {int(material): grid_polygons(labels, material, width, depth=depth) for material in np.unique(labels)}
+        for points, indexes in boundary_chains(edges, pairs, columns, rows):
             if len(indexes) >= 3:
                 straighten_chain(np.array(points) * cell, indexes, pairs[indexes[0]], regions,
                                  source, lines, tree, previous, locked)
@@ -212,7 +212,7 @@ def follow_source_edges(labels, image, width, locked=None):
             # Strip overlays insert collinear vertices at every former grid
             # step. Remove those exact subdivisions before triangulation.
             regions = {material: region.simplify(0) for material, region in regions.items()}
-            canvas = box(0, 0, width, width)
+            canvas = box(0, 0, width, depth)
             combined = union_all(list(regions.values()), grid_size=PRECISION_MM)
             if (abs(sum(region.area for region in regions.values()) - canvas.area) <= 0.001
                     and combined.symmetric_difference(canvas, grid_size=PRECISION_MM).area <= 0.001):
@@ -223,16 +223,21 @@ def follow_source_edges(labels, image, width, locked=None):
     return None
 
 
-def surface_labels(top, regions, width, preview_side=480):
-    centers = (np.arange(preview_side) + 0.5) * width / preview_side
-    indices = np.floor(centers * top.shape[0] / width).astype(np.intp)
-    labels = top[np.ix_(indices, indices)].copy()
+def surface_labels(top, regions, width, preview_side=480, *, depth=None):
+    rows, columns = top.shape
+    depth = width * rows / columns if depth is None else depth
+    view_width, view_height = fitted_image_size((width, depth), preview_side)
+    x_centers = (np.arange(view_width) + 0.5) * width / view_width
+    y_centers = (np.arange(view_height) + 0.5) * depth / view_height
+    indices = (np.floor(y_centers * rows / depth).astype(np.intp),
+               np.floor(x_centers * columns / width).astype(np.intp))
+    labels = top[np.ix_(*indices)].copy()
     for material, polygons in regions:
         for area in polygons:
             left, top_edge, right, bottom = area.bounds
-            x = np.flatnonzero((centers >= left) & (centers <= right))
-            y = np.flatnonzero((centers >= top_edge) & (centers <= bottom))
-            hit = intersects_xy(area, centers[x][None, :], centers[y][:, None])
+            x = np.flatnonzero((x_centers >= left) & (x_centers <= right))
+            y = np.flatnonzero((y_centers >= top_edge) & (y_centers <= bottom))
+            hit = intersects_xy(area, x_centers[x][None, :], y_centers[y][:, None])
             row, column = np.nonzero(hit)
             labels[y[row], x[column]] = material
     return labels, indices

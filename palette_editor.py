@@ -162,9 +162,12 @@ def edit_palette(parent, initial, available, apply, *, allow_custom_slots=False)
             names = visible_palette.names
             recipe.set(f"Face {names[top]}  ·  Middle {names[middle]}  ·  Inner {names[bottom]}")
 
-    def finish():
+    def finish(*, non_shading=False):
+        if non_shading:
+            for _, _, _, amount in rows[:count.get()]:
+                amount.set("0")
         try:
-            apply(current_palette())
+            apply(current_palette(), non_shading=non_shading)
         except ValueError as error:
             status.set(str(error))
             return
@@ -212,6 +215,7 @@ def edit_palette(parent, initial, available, apply, *, allow_custom_slots=False)
     controls = ttk.Frame(panel)
     controls.grid(row=6, column=1, sticky="e")
     ttk.Button(controls, text="Cancel", command=close).pack(side="left")
+    ttk.Button(controls, text="Non-shading mode", command=lambda: finish(non_shading=True)).pack(side="left", padx=(6, 0))
     use_button = ttk.Button(controls, text="Use these filaments", command=finish)
     use_button.pack(side="left", padx=(6, 0))
     count_selector.bind("<<ComboboxSelected>>", change_count)

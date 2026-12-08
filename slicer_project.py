@@ -21,7 +21,7 @@ from mesh import make_face_mesh, make_mesh, verify_mesh
 from filament_palette import DEFAULT_PALETTE, DEFAULT_SLOTS, HEX_COLOR, MAX_FILAMENTS, Filament, FilamentPalette
 from layer_stack import LayerStack, StackPlan
 from planner import WIDTH_MM, Plan
-from print_dimensions import FIRST_LAYER_LINE_WIDTH_MM, FIRST_LAYER_MM, LAYER_MM, Z_LEVELS
+from print_dimensions import FIRST_LAYER_LINE_WIDTH_MM, FIRST_LAYER_MM, LAYER_MM, Z_LEVELS, fitted_image_size
 
 
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
@@ -47,7 +47,7 @@ def default_slicer():
     return shutil.which("orca-slicer") or (str(app) if app.is_file() else None)
 
 
-def load_profile(path, slots=None):
+def load_profile(path, slots=None, *, width=WIDTH_MM, depth=None):
     try:
         with ZipFile(path) as project:
             settings = json.loads(project.read(CONFIG))
@@ -68,9 +68,18 @@ def load_profile(path, slots=None):
         xs, ys = zip(*points, strict=True)
     except (TypeError, ValueError) as error:
         raise ValueError("The selected profile does not describe a printable bed.") from error
-    if min(max(xs) - min(xs), max(ys) - min(ys)) < WIDTH_MM:
-        raise ValueError(f"The print needs an area at least {WIDTH_MM} mm wide and deep.")
-    origin = ((min(xs) + max(xs) - WIDTH_MM) / 2, (min(ys) + max(ys) - WIDTH_MM) / 2)
+    depth = width if depth is None else depth
+    if max(xs) - min(xs) < width or max(ys) - min(ys) < depth:
+        raise ValueError(f"The print needs a {width:g} × {depth:g} mm area.")
+    origin = ((min(xs) + max(xs) - width) / 2, (min(ys) + max(ys) - depth) / 2)
+    tower_y = settings.get("wipe_tower_y")
+    if depth > WIDTH_MM and settings.get("enable_prime_tower") == "1" and isinstance(tower_y, list) and tower_y:
+        # Leave a rear strip for the prime tower when the larger square reaches its usual position.
+        front = min(ys) + 5
+        rear = front + depth + 12
+        if rear <= max(ys) - 25:
+            origin = (origin[0], front)
+            settings["wipe_tower_y"] = [f"{max(float(tower_y[0]), rear):g}", *tower_y[1:]]
 
     settings.update(
         {
@@ -156,7 +165,7 @@ def add_mesh(resources, number, name, vertices, triangles, *, material=None, mat
         ET.SubElement(triangle_list, core("triangle"), v1=str(a), v2=str(b), v3=str(c))
 
 
-def artwork_meshes(layers, top_regions, names, z_levels=Z_LEVELS, face_meshes=None):
+def artwork_meshes(layers, top_regions, names, z_levels=Z_LEVELS, face_meshes=None, *, width=WIDTH_MM, depth=None):
     # The planner keeps recipes in viewing order, from backing to face.
     # Reverse the stack and mirror the artwork for a face-down build.
     voxels = layers[::-1, ::-1, ::-1].transpose(1, 0, 2)
@@ -171,12 +180,13 @@ def artwork_meshes(layers, top_regions, names, z_levels=Z_LEVELS, face_meshes=No
         if top_regions:
             occupied[:, :, 0] = False
         if occupied.any():
-            vertices, triangles = make_mesh(occupied, z_levels)
-            verify_mesh(vertices, triangles, occupied, z_levels)
+            vertices, triangles = make_mesh(occupied, z_levels, width, depth=depth)
+            verify_mesh(vertices, triangles, occupied, z_levels, width, depth=depth)
             yield material + 1, material, name, vertices, triangles
 
     for material, polygons in top_regions or ():
-        vertices, triangles = (make_face_mesh(polygons, z_levels) if face_meshes is None else face_meshes[material])
+        vertices, triangles = (make_face_mesh(polygons, z_levels, width, depth=depth)
+                               if face_meshes is None else face_meshes[material])
         yield material + len(names) + 1, material, f"{names[material]} artwork face", vertices, triangles
 
 
@@ -212,7 +222,7 @@ def write_package(destination, model, image, *, xml_parts=(), data_parts=()):
     ET.SubElement(links, "Relationship", Target="/" + MODEL_PATH, Id="model", Type=MODEL_RELATIONSHIP)
     ET.SubElement(links, "Relationship", Target="/" + PREVIEW_PATH, Id="thumbnail", Type=THUMBNAIL_RELATIONSHIP)
     thumbnail = BytesIO()
-    image.resize((320, 320), Image.Resampling.NEAREST).save(thumbnail, format="PNG")
+    image.resize(fitted_image_size(image.size, 320), Image.Resampling.NEAREST).save(thumbnail, format="PNG")
 
     with ZipFile(destination, "w", compression=ZIP_DEFLATED) as project:
         for path, tree in (("[Content_Types].xml", types), ("_rels/.rels", links), (MODEL_PATH, model), *xml_parts):
@@ -229,7 +239,7 @@ def add_filament_assignment(obj, number, name, slot):
 
 
 def build_project(destination, title, layers, image, profile, origin, application, slots, top_regions=None, *,
-                  palette=None, z_levels=Z_LEVELS, face_meshes=None):
+                  palette=None, z_levels=Z_LEVELS, face_meshes=None, width=WIDTH_MM, depth=None):
     ET.register_namespace("", CORE)
     ET.register_namespace("p", PRODUCTION)
     model = ET.Element(
@@ -259,7 +269,8 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
     settings = ET.Element("config")
     obj = ET.SubElement(settings, "object", id=assembly_id)
     ET.SubElement(obj, "metadata", key="name", value=title)
-    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names, z_levels, face_meshes):
+    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names, z_levels, face_meshes,
+                                                                     width=width, depth=depth):
         add_mesh(meshes, number, name, vertices, triangles)
         ET.SubElement(
             components, core("component"),
@@ -288,7 +299,7 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
 
 
 def build_portable_project(destination, title, layers, image, palette, top_regions, estimated_changes, *,
-                           z_levels=Z_LEVELS, face_meshes=None):
+                           z_levels=Z_LEVELS, face_meshes=None, width=WIDTH_MM, depth=None):
     ET.register_namespace("", CORE)
     model = ET.Element(core("model"), unit="millimeter")
     ET.SubElement(model, core("metadata"), name="Application").text = "Filament Budget"
@@ -310,7 +321,8 @@ def build_portable_project(destination, title, layers, image, palette, top_regio
     ET.SubElement(obj, "metadata", key="name", value=title)
     parts = []
     names = filament_part_names(palette, palette.slots)
-    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names, z_levels, face_meshes):
+    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names, z_levels, face_meshes,
+                                                                     width=width, depth=depth):
         add_mesh(resources, number, name, vertices, triangles, material=material, material_id=material_id)
         add_filament_assignment(obj, number, name, palette.slots[material])
         parts.append(number)
@@ -368,6 +380,8 @@ class PreparedArtwork:
     z_levels: tuple
     face_meshes: dict | None
     follow_edges: bool
+    width: float = WIDTH_MM
+    depth: float = WIDTH_MM
 
     def grid_layer(self, number):
         if not 1 <= number <= self.stack.total:
@@ -378,7 +392,9 @@ class PreparedArtwork:
 
 
 def prepare_artwork(planner, plan, *, progress=lambda _: None, test_crop=None, follow_edges=True):
-    progress(f"Building artwork with {plan.changes} estimated changes…")
+    width, depth = planner.footprint
+    columns, rows = planner.print_size.raster_size(planner.source_size)
+    progress(f"Rendering {columns} × {rows} at {width:g} × {depth:g} mm with {plan.changes} estimated changes…")
     masks, grid_image = planner.render(plan)
     follow_edges = follow_edges and test_crop is None
     if follow_edges:
@@ -390,20 +406,24 @@ def prepare_artwork(planner, plan, *, progress=lambda _: None, test_crop=None, f
         masks, image, regions = build_test_coupon(planner, plan, test_crop, masks, grid_image, regions)
     z_levels = planner.mesh_heights
     try:
-        face_meshes = {material: make_face_mesh(polygons, z_levels) for material, polygons in regions} if regions else None
+        face_meshes = {material: make_face_mesh(polygons, z_levels, width, depth=depth)
+                       for material, polygons in regions} if regions else None
     except AssertionError:
         if not follow_edges or regions is None:
             raise
         progress("Using the grid outline after a mesh validation check…")
         regions = planner.top_geometry(plan, masks)
-        face_meshes = {material: make_face_mesh(polygons, z_levels) for material, polygons in regions} if regions else None
+        face_meshes = {material: make_face_mesh(polygons, z_levels, width, depth=depth)
+                       for material, polygons in regions} if regions else None
     if test_crop is None:
         image = planner.geometry_preview(masks, regions) if regions is not None else grid_image
-    return PreparedArtwork(plan, planner.stack, masks, image, regions, z_levels, face_meshes, follow_edges)
+    return PreparedArtwork(plan, planner.stack, masks, image, regions, z_levels, face_meshes, follow_edges, width, depth)
 
 
 def artwork_for_export(planner, plan, prepared, progress, test_crop, follow_edges):
-    if test_crop is None and prepared is not None and prepared.plan is plan and prepared.follow_edges == follow_edges:
+    if (test_crop is None and prepared is not None and prepared.plan is plan and prepared.follow_edges == follow_edges
+            and (prepared.width, prepared.depth) == planner.footprint
+            and prepared.layers.shape[:2][::-1] == planner.print_size.raster_size(planner.source_size)):
         return prepared
     return prepare_artwork(planner, plan, progress=progress, test_crop=test_crop, follow_edges=follow_edges)
 
@@ -419,7 +439,8 @@ def export_standalone(planner, budget, destination, *,
             destination.exists() and template_path.exists() and destination.samefile(template_path)
         ):
             raise ValueError("Save the export to a different file from the slicer template.")
-        settings, origin, application = load_profile(template_path, planner.palette.slots)
+        width, depth = planner.footprint
+        settings, origin, application = load_profile(template_path, planner.palette.slots, width=width, depth=depth)
         if application and application.startswith("BambuStudio") and settings["printer_model"].startswith("Bambu Lab "):
             # Bambu's equivalent of Orca's rectilinear token at 100% infill.
             settings["sparse_infill_pattern"] = "zig-zag"
@@ -433,13 +454,14 @@ def export_standalone(planner, budget, destination, *,
         artwork = artwork_for_export(planner, plan, prepared, progress, test_crop, follow_edges)
         if project_template is None:
             build_portable_project(project, destination.stem, artwork.layers, artwork.image, planner.palette,
-                                   artwork.regions, plan.changes, z_levels=artwork.z_levels, face_meshes=artwork.face_meshes)
+                                   artwork.regions, plan.changes, z_levels=artwork.z_levels,
+                                   face_meshes=artwork.face_meshes, width=artwork.width, depth=artwork.depth)
         else:
             if planner.has_protected_top(plan):
                 settings["wall_generator"] = "arachne"
             build_project(project, destination.stem, artwork.layers, artwork.image, settings, origin, application,
                           planner.palette.slots, artwork.regions, palette=planner.palette,
-                          z_levels=artwork.z_levels, face_meshes=artwork.face_meshes)
+                          z_levels=artwork.z_levels, face_meshes=artwork.face_meshes, width=artwork.width, depth=artwork.depth)
         project.replace(destination)
     if on_saved is not None:
         on_saved(artwork)
@@ -452,7 +474,8 @@ def export_verified(planner, budget, destination, profile, slicer, slots=None,
     title = Path(destination).stem
     palette = planner.palette
     slots = tuple(slots) if slots is not None else palette.slots
-    settings, origin, application = load_profile(profile, slots)
+    width, depth = planner.footprint
+    settings, origin, application = load_profile(profile, slots, width=width, depth=depth)
     if palette.slots != slots:
         remapped = tuple(replace(f, slot=slot) for f, slot in zip(palette.filaments, slots, strict=True))
         palette = FilamentPalette(remapped, calibrated=palette.calibrated)
@@ -479,7 +502,8 @@ def export_verified(planner, budget, destination, profile, slicer, slots=None,
 
             artwork = artwork_for_export(planner, plan, prepared, progress, test_crop, follow_edges)
             build_project(project, title, artwork.layers, artwork.image, print_settings, origin, application, slots,
-                          artwork.regions, palette=palette, z_levels=artwork.z_levels, face_meshes=artwork.face_meshes)
+                          artwork.regions, palette=palette, z_levels=artwork.z_levels,
+                          face_meshes=artwork.face_meshes, width=artwork.width, depth=artwork.depth)
             progress("Slicing to verify the filament-change count…")
             layers, changes = verify_slice(project, folder, slicer, planner.stack.total)
             if changes <= budget:

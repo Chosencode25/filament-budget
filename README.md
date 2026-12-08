@@ -33,6 +33,12 @@ For automatic swap verification, install OrcaSlicer and run `python filament_bud
 
 Use **File → Save Project** to bundle the original image and editable settings in a `.filamentbudget` file. **Open Project** rebuilds the preview from the saved settings. Use **Save Project As** for a separate copy.
 
+Open **Print size & quality** to set the longest side from 40 to 200 mm. The other side follows the source image's proportions. At Standard quality, a 2:1 image set to 160 mm renders at 320 × 160 and prints at 160 × 80 mm. Draft uses about 0.625 mm per pixel and Fine about 0.40 mm. The main preview uses the planning grid. **View layers** and 3MF export use the selected export grid.
+
+Open **Final Artwork** to adjust the predicted print. **Whole image** sets the global adjustments. Add a selection to paint or erase a local mask, adjust its sliders, and change its priority with **Move up** or **Move down**. **Show selection** displays the mask. Choose **Apply** to use the result in the layer viewer and exports. Editable projects keep the original image and save the adjustments and brush strokes separately.
+
+In **Filaments & color map**, click **Non-shading mode** to set the active filaments to 0% show-through and allow multiple colors only on the face layer. Deeper layers each use one filament, and the swap limit still applies.
+
 1. Open an image. Use **Import filament colors** to load a saved color set in the standalone edition, or start with the bundled set and edit its colors.
 2. Open **Filaments & color map**, set **Number of colors**, and choose the slicer slots, colors, and show-through values. The planner may use fewer filaments to stay within the swap limit. Artwork layers default to four colors and backing layers to two. In **Layer settings**, select **Allowed colors** and set **Max colors** to **Unlimited** to let that layer use any allowed filament in the palette. Custom color maps are estimates. The bundled four-color set uses the original swatch calibration.
 3. Set the maximum filament changes. In **Layer settings**, you can set 1–64 total layers, up to 16 artwork layers, a multicolor-layer limit, and filament rules for individual layers. Prints start with 13 layers by default. Use **Protect detail** to select light lettering on the face. The verified edition also offers **Trace a line**.

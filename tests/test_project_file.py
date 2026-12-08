@@ -9,6 +9,7 @@ from PIL import Image
 from filament_palette import DEFAULT_PALETTE, FilamentPalette
 from layer_stack import LayerRule, LayerStack
 from planner import BudgetPlanner
+from print_dimensions import PrintSize
 from project_file import ProjectSettings, load_project, save_project
 
 
@@ -21,9 +22,11 @@ class ProjectFileTests(unittest.TestCase):
             palette = FilamentPalette.custom(DEFAULT_PALETTE.filaments[:3])
             stack = LayerStack(5, 4, 2, ((2, LayerRule((3,), 1)),))
             marks = (("line", ((16, 16), (32, 32))),)
-            settings = ProjectSettings(palette, stack, 9, marks, True)
-            original = BudgetPlanner(image, palette, stack)
+            size = PrintSize(120, "Fine")
+            settings = ProjectSettings(palette, stack, 9, marks, True, size)
+            original = BudgetPlanner(image, palette, stack, print_size=size)
             original.set_detail_marks(original.source_image(640), marks)
+            expected, preview = original.render(original.choose(settings.budget))
             target = folder / "original.filamentbudget"
             save_project(target, image.name, image.read_bytes(), settings)
             image.unlink()
@@ -31,10 +34,11 @@ class ProjectFileTests(unittest.TestCase):
             target.rename(moved)
             name, data, reopened = load_project(moved)
             self.assertEqual(reopened, settings)
-            restored = BudgetPlanner(Path(name), reopened.palette, reopened.stack, image_bytes=data)
+            restored = BudgetPlanner(Path(name), reopened.palette, reopened.stack, image_bytes=data,
+                                     print_size=reopened.print_size)
             restored.set_detail_marks(restored.source_image(640), reopened.marks)
-            expected, preview = original.render(original.choose(settings.budget))
             actual, actual_preview = restored.render(restored.choose(reopened.budget))
+            self.assertEqual(actual.shape[:2], (300, 300))
             np.testing.assert_array_equal(expected, actual)
             np.testing.assert_array_equal(preview, actual_preview)
 

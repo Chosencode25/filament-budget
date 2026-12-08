@@ -6,7 +6,7 @@ from tkinter import ttk
 
 from PIL import Image, ImageTk
 
-from planner import WIDTH_MM
+from print_dimensions import WIDTH_MM, fitted_image_size
 
 
 def edit_selection(parent, image, apply, *, marks=(), crop=False, initial_crop=None, allow_line=True):
@@ -17,7 +17,8 @@ def edit_selection(parent, image, apply, *, marks=(), crop=False, initial_crop=N
     panel = ttk.Frame(window, padding=12)
     panel.pack(fill="both", expand=True)
     size = min(620, max(360, parent.winfo_screenheight() - 200))
-    photo = ImageTk.PhotoImage(image.resize((size, size), Image.Resampling.LANCZOS), master=window)
+    width, height = fitted_image_size(image.size, size)
+    photo = ImageTk.PhotoImage(image.resize((width, height), Image.Resampling.LANCZOS), master=window)
     scale = size / WIDTH_MM
     detail_mode = "line" if allow_line else "letters"
     mode = tk.StringVar(window, value="crop" if crop else detail_mode)
@@ -40,13 +41,13 @@ def edit_selection(parent, image, apply, *, marks=(), crop=False, initial_crop=N
     if not crop:
         ttk.Button(tool_row, text="Undo", command=lambda: undo()).pack(side="right")
 
-    canvas = tk.Canvas(panel, width=size, height=size, borderwidth=0, highlightthickness=0, cursor="crosshair")
+    canvas = tk.Canvas(panel, width=width, height=height, borderwidth=0, highlightthickness=0, cursor="crosshair")
     canvas.pack()
     canvas.create_image(0, 0, image=photo, anchor="nw")
     canvas.photo = photo
 
     def point(event):
-        return tuple(max(0, min(size, value)) / scale for value in (event.x, event.y))
+        return max(0, min(width, event.x)) / scale, max(0, min(height, event.y)) / scale
 
     def rectangle(points):
         (x0, y0), (x1, y1) = points[0], points[-1]

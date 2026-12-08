@@ -16,6 +16,23 @@ from slicer_project import CORE, MODEL_PATH, PreparedArtwork, export_standalone,
 
 
 class LayerStackTests(unittest.TestCase):
+    def test_non_shading_keeps_the_face_multicolor_and_every_other_layer_solid(self):
+        from dataclasses import replace
+
+        palette = FilamentPalette.custom(replace(filament, show_through=0)
+                                          for filament in DEFAULT_PALETTE.filaments)
+        stack = LayerStack(5, 3, overrides=((1, LayerRule((1,), 1)), (4, LayerRule((2,), 1))))
+        preset = stack.non_shading(palette)
+        self.assertEqual(preset.total, stack.total)
+        self.assertEqual([maximum for _, maximum in preset.layer_options(palette)], [4, 1, 1, 1, 1])
+        planner = BudgetPlanner(self.path, palette, preset)
+        plan = planner.choose(9)
+        layers, _ = planner.render(plan)
+        self.assertGreater(len(np.unique(layers[:, :, -1])), 1)
+        for layer in range(1, preset.total):
+            self.assertEqual(len(np.unique(layers[:, :, -1 - layer])), 1)
+        np.testing.assert_array_equal(planner.custom.returned, 0)
+
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)

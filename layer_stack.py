@@ -59,6 +59,15 @@ class LayerStack:
     def rule(self, number):
         return next((rule for index, rule in self.overrides if index == number), LayerRule())
 
+    def non_shading(self, palette):
+        """Allow the full palette on the face and keep every deeper layer solid."""
+        active = set(palette.slots)
+        overrides = [(1, LayerRule(maximum=UNLIMITED_COLORS))]
+        for number in range(2, self.total + 1):
+            allowed = tuple(slot for slot in self.rule(number).slots if slot in active)
+            overrides.append((number, LayerRule(allowed, 1)))
+        return LayerStack(self.total, 1, 1, tuple(overrides))
+
     def layer_options(self, palette):
         result = []
         for number in range(1, self.total + 1):

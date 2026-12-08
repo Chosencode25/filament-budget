@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from filament_palette import rgb_colors
-from planner import WIDTH_MM
+from print_dimensions import fitted_image_size
 
 
 def layer_view(artwork, palette, number):
@@ -15,7 +15,7 @@ def layer_view(artwork, palette, number):
     if number == 1 and artwork.regions:
         from print_edges import surface_labels
 
-        labels, _ = surface_labels(labels, artwork.regions, WIDTH_MM)
+        labels, _ = surface_labels(labels, artwork.regions, artwork.width, depth=artwork.depth)
         areas = np.zeros(len(palette.filaments))
         for material, polygons in artwork.regions:
             areas[material] += sum(polygon.area for polygon in polygons)
@@ -71,7 +71,8 @@ class LayerViewer:
         low, high = self.artwork.stack.heights[number - 1:number + 1]
         self.info.configure(text=f"{kind}  ·  {high - low:.2f} mm thick  ·  Z {low:.2f}–{high:.2f} mm")
         image, coverage = layer_view(self.artwork, self.palette, number)
-        self.photo = ImageTk.PhotoImage(image.resize((400, 400), Image.Resampling.NEAREST), master=self.window)
+        self.photo = ImageTk.PhotoImage(image.resize(fitted_image_size(image.size, 400), Image.Resampling.NEAREST),
+                                       master=self.window)
         self.preview.configure(image=self.photo)
         for child in self.legend.winfo_children():
             child.destroy()

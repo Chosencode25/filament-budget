@@ -4,8 +4,7 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
-from planner import GRID_SIDE, WIDTH_MM
-from print_dimensions import Z_LEVELS
+from print_dimensions import WIDTH_MM, Z_LEVELS
 
 
 CELL_FACES = (
@@ -31,7 +30,7 @@ def boundary_faces(occupied):
     return faces, cells
 
 
-def make_mesh(occupied, z_levels=Z_LEVELS):
+def make_mesh(occupied, z_levels=Z_LEVELS, width=WIDTH_MM, *, depth=None):
     faces, cells = boundary_faces(occupied)
     edge_uses = defaultdict(list)
     for face_index, corners in enumerate(faces):
@@ -72,11 +71,12 @@ def make_mesh(occupied, z_levels=Z_LEVELS):
             pair(*matching)
             split_edges.append((ends, matching))
 
-    mm_per_cell = WIDTH_MM / GRID_SIDE
+    depth = width if depth is None else depth
+    step_x, step_y = width / occupied.shape[0], depth / occupied.shape[1]
 
     def world(point):
         x, y, z = point
-        return x * mm_per_cell, y * mm_per_cell, z_levels[z]
+        return x * step_x, y * step_y, z_levels[z]
 
     indices, vertices, triangles = {}, [], []
     for face_index, corners in enumerate(faces):
@@ -111,8 +111,10 @@ def make_mesh(occupied, z_levels=Z_LEVELS):
     return vertices, triangles
 
 
-def verify_mesh(vertices, triangles, occupied, z_levels=Z_LEVELS):
-    expected = (WIDTH_MM / GRID_SIDE)**2 * np.sum(occupied.sum(axis=(0, 1)) * np.diff(z_levels))
+def verify_mesh(vertices, triangles, occupied, z_levels=Z_LEVELS, width=WIDTH_MM, *, depth=None):
+    depth = width if depth is None else depth
+    cell_area = (width / occupied.shape[0]) * (depth / occupied.shape[1])
+    expected = cell_area * np.sum(occupied.sum(axis=(0, 1)) * np.diff(z_levels))
     return verify_volume(vertices, triangles, expected)
 
 
@@ -128,16 +130,17 @@ def verify_volume(vertices, triangles, expected):
     return measured
 
 
-def make_face_mesh(polygons, z_levels=Z_LEVELS):
+def make_face_mesh(polygons, z_levels=Z_LEVELS, width=WIDTH_MM, *, depth=None):
     from shapely import constrained_delaunay_triangles, get_parts, orient_polygons
     from shapely.affinity import scale
 
     low, high = z_levels[:2]
+    depth = width if depth is None else depth
     vertices, triangles = [], []
     for area in polygons:
         # Mirror X for the bed-facing artwork. The image coordinate system
         # points down in Y, so its rows are reversed for printer coordinates.
-        area = orient_polygons(scale(area, -1, -1, origin=(WIDTH_MM / 2, WIDTH_MM / 2)))
+        area = orient_polygons(scale(area, -1, -1, origin=(width / 2, depth / 2)))
         faces = [tuple(face.exterior.coords[:3])
                  for face in get_parts(orient_polygons(constrained_delaunay_triangles(area)))]
         points = [point for face in faces for point in face]

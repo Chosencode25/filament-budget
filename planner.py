@@ -1,5 +1,6 @@
 """Precompute image matching and the lowest-error menu for every swap budget."""
 
+from copy import copy
 from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
@@ -7,16 +8,15 @@ from io import BytesIO
 import numpy as np
 from PIL import Image, ImageCms, ImageOps
 
+from artwork_edits import NO_ARTWORK_EDITS, apply_artwork_edits
 from color_math import distance_matrix, srgb_to_lab
 from filament_palette import DEFAULT_PALETTE, generate_map, layer_recipes
 from layer_stack import DEFAULT_STACK, StackPlanner
-from print_dimensions import BACKING_LAYER_COUNT, Z_LEVELS
+from print_dimensions import BACKING_LAYER_COUNT, DEFAULT_PRINT_SIZE, GRID_SIDE, WIDTH_MM, Z_LEVELS, fitted_image_size
 from regions import small_regions
 
 
 IMAGE_BACKGROUND = "#EFF0F1"
-WIDTH_MM = 80
-GRID_SIDE = 160
 COVER_IMAGE_HASH = "3fdcb8381c83599b5396dc48d4f3b4707760b27e73fae0785fe479ce814bd222"
 LOWER_ISLAND_CELLS = 6
 LOWER_ISLAND_MAX_COLOR_LOSS = 6
@@ -49,20 +49,12 @@ def load_source_image(path):
         return opaque
 
 
-def fitted_image_size(source_size, side):
-    longest = max(source_size)
-    return tuple(max(1, round(value / longest * side)) for value in source_size)
-
-
 def load_image(path, size=GRID_SIDE):
     return fit_source_image(load_source_image(path), size)
 
 
 def fit_source_image(source, size=GRID_SIDE):
-    fitted = fitted_image_size(source.size, size)
-    result = Image.new("RGB", (size, size), IMAGE_BACKGROUND)
-    result.paste(source.resize(fitted, Image.Resampling.LANCZOS), tuple(round((size - axis) / 2) for axis in fitted))
-    return result
+    return source.resize(fitted_image_size(source.size, size), Image.Resampling.LANCZOS)
 
 
 def recipe_numbers(layers, color_count):
@@ -70,13 +62,13 @@ def recipe_numbers(layers, color_count):
     return (((base != 0) * color_count + top) * color_count + middle) * color_count + bottom
 
 
-def clean_lower_islands(layers, color_costs, rows, columns, weights, color_count):
+def clean_lower_islands(layers, color_costs, rows, columns, weights, color_count, *, limit=LOWER_ISLAND_CELLS):
     """Consolidate small buried islands when a neighbor keeps a similar visible color."""
     pixel_rows = rows.reshape(layers.shape[:2])
     weights = weights.reshape(layers.shape[:2])
     for layer_number, recipe_stride in ((1, 1), (2, color_count)):
         layer = layers[:, :, layer_number]
-        components = list(small_regions(layer, LOWER_ISLAND_CELLS, color_count=color_count))
+        components = list(small_regions(layer, limit, color_count=color_count))
         if not components:
             continue
         cells, boundary_edges = zip(*components)
@@ -199,10 +191,14 @@ def search_menus(bin_costs, histogram, color_count):
 
 
 class BudgetPlanner:
-    def __init__(self, path, palette=DEFAULT_PALETTE, stack=DEFAULT_STACK, *, image_bytes=None):
+    def __init__(self, path, palette=DEFAULT_PALETTE, stack=DEFAULT_STACK, *, image_bytes=None,
+                 print_size=DEFAULT_PRINT_SIZE, artwork_edits=NO_ARTWORK_EDITS):
         self.path = path
         self.image_bytes = image_bytes
-        self.original = self.source_image()
+        source = self.source_image(size=None)
+        self.source_size = source.size
+        self.original = fit_source_image(source)
+        self.print_size = print_size
         self.cover = None
         if sha256(self.original.tobytes()).hexdigest() == COVER_IMAGE_HASH:
             try:
@@ -210,16 +206,30 @@ class BudgetPlanner:
             except ImportError as error:
                 raise ValueError("The album-cover preset requires Shapely 2.1 or newer.") from error
 
-            self.cover = CoverStrokes(WIDTH_MM)
+            self.cover = CoverStrokes(print_size.width)
         self.details = self.cover
         self.detail_marks = ()
         self.previews = {}
         self.stack = stack
-        self.target_lab = srgb_to_lab(np.asarray(self.original).reshape(-1, 3))
+        self.artwork_edits = artwork_edits
+        self.plan_artwork(palette)
+
+    def with_artwork_edits(self, edits):
+        if edits == self.artwork_edits:
+            return self
+        planner = copy(self)
+        planner.artwork_edits = edits
+        planner.previews = {}
+        planner.plan_artwork(self.palette)
+        return planner
+
+    def plan_artwork(self, palette):
+        working = apply_artwork_edits(self.original, self.artwork_edits)
+        self.target_lab = srgb_to_lab(np.asarray(working).reshape(-1, 3))
         # Bright details get some extra weight, including light lettering and
         # lightning on the reference artwork.
         self.weights = 1 + 0.65 * np.clip((self.target_lab[:, 0] - 65) / 35, 0, 1)
-        indexed = self.original.quantize(colors=256, dither=Image.Dither.NONE)
+        indexed = working.quantize(colors=256, dither=Image.Dither.NONE)
         self.index = np.asarray(indexed)
         bins = np.array(indexed.getpalette(), dtype=np.uint8).reshape(-1, 3)
         self.histogram = np.bincount(
@@ -231,6 +241,26 @@ class BudgetPlanner:
     def source_image(self, size=GRID_SIDE):
         source = load_source_image(BytesIO(self.image_bytes) if self.image_bytes is not None else self.path)
         return source if size is None else fit_source_image(source, size)
+
+    def artwork_image(self, size):
+        return apply_artwork_edits(self.source_image(size), self.artwork_edits)
+
+    @property
+    def footprint(self):
+        return self.print_size.footprint(self.source_size)
+
+    def set_print_size(self, print_size):
+        if print_size == self.print_size:
+            return
+        if self.cover is not None or self.detail_marks:
+            from cover_strokes import CoverStrokes, details_from_marks
+
+            cover = CoverStrokes(print_size.width) if self.cover is not None else None
+            width, depth = print_size.footprint(self.source_size)
+            details = details_from_marks(width, self.source_image(640), self.detail_marks, cover, depth=depth)
+            self.cover, self.details = cover, details
+        self.print_size = print_size
+        self.previews.clear()
 
     def set_palette(self, palette):
         custom = None
@@ -269,10 +299,11 @@ class BudgetPlanner:
         self.max_estimate = int(self.changes.max())
         self.update_budget_plans()
 
-    def set_stack(self, stack):
-        stack.layer_options(self.palette)
+    def set_stack(self, stack, *, palette=None):
+        palette = self.palette if palette is None else palette
+        stack.layer_options(palette)
         self.stack = stack
-        self.set_palette(self.palette)
+        self.set_palette(palette)
 
     @property
     def minimum_changes(self):
@@ -294,7 +325,8 @@ class BudgetPlanner:
         except ImportError as error:
             raise ValueError("Protect detail requires Shapely 2.1 or newer.") from error
 
-        self.details = details_from_marks(WIDTH_MM, image, marks, self.cover)
+        width, depth = self.footprint
+        self.details = details_from_marks(width, image, marks, self.cover, depth=depth)
         self.detail_marks = tuple(marks)
         self.previews.clear()
         if self.custom is not None:
@@ -349,7 +381,8 @@ class BudgetPlanner:
         allowed = self.allowed(plan)
         chosen = allowed[self.bin_costs[:, allowed].argmin(axis=1)]
         layers = self.recipes[chosen[self.index]]
-        clean_lower_islands(layers, self.bin_costs, self.index, np.arange(len(self.swatches)), self.weights, self.color_count)
+        clean_lower_islands(layers, self.bin_costs, self.index, np.arange(len(self.swatches)), self.weights,
+                            self.color_count, limit=self.island_limit(LOWER_ISLAND_CELLS, GRID_SIDE))
         if self.has_protected_top(plan):
             self.clean_detail_top(layers)
             image = self.detail_preview(plan, layers)
@@ -359,24 +392,30 @@ class BudgetPlanner:
         return image
 
     def render(self, plan, *, protect=True):
+        side = self.print_size.grid_side
+        width, height = self.print_size.raster_size(self.source_size)
+        shape = (height, width)
+        target = self.target_lab if side == GRID_SIDE else srgb_to_lab(np.asarray(self.artwork_image(side)).reshape(-1, 3))
+        weights = self.weights if side == GRID_SIDE else 1 + 0.65 * np.clip((target[:, 0] - 65) / 35, 0, 1)
         if self.custom is not None:
             recipes = np.unique(self.stack_recipes[plan][self.custom.present], axis=0)
             colors = srgb_to_lab(self.custom.composite(recipes))
-            costs = distance_matrix(self.target_lab, colors)
-            labels = smooth_assignments(costs * self.weights[:, None], self.target_lab, recipes, bed_first=True)
-            layers = recipes[labels].reshape(GRID_SIDE, GRID_SIDE, self.stack.total)[:, :, ::-1].copy()
+            costs = distance_matrix(target, colors)
+            labels = smooth_assignments(costs, target, recipes, bed_first=True, shape=shape, weights=weights)
+            layers = recipes[labels].reshape(*shape, self.stack.total)[:, :, ::-1].copy()
             if protect and self.has_protected_top(plan):
                 self.clean_detail_top(layers)
             return layers, self.custom_preview(plan, layers, protect=protect)
         allowed = self.allowed(plan)
         subset = self.recipes[allowed]
-        costs = distance_matrix(self.target_lab, self.palette_lab[allowed])
+        costs = distance_matrix(target, self.palette_lab[allowed])
         protected = protect and self.has_protected_top(plan)
-        local_labels = smooth_assignments(costs * self.weights[:, None], self.target_lab, subset)
-        layers = subset[local_labels].reshape(GRID_SIDE, GRID_SIDE, 4)
+        local_labels = smooth_assignments(costs, target, subset, shape=shape, weights=weights)
+        layers = subset[local_labels].reshape(*shape, 4)
         columns = np.full(len(self.swatches), -1)
         columns[allowed] = np.arange(len(allowed))
-        clean_lower_islands(layers, costs, np.arange(GRID_SIDE ** 2), columns, self.weights, self.color_count)
+        clean_lower_islands(layers, costs, np.arange(height * width), columns, weights, self.color_count,
+                            limit=self.island_limit(LOWER_ISLAND_CELLS, side))
         if protected:
             self.clean_detail_top(layers)
             return layers, self.detail_preview(plan, layers)
@@ -388,12 +427,18 @@ class BudgetPlanner:
             return self.details is not None and plan.highlight is not None
         return self.details is not None and (plan.top & 1) != 0 and plan.top != 1
 
-    def clean_detail_top(self, layers):
-        from cover_strokes import merge_islands
+    def island_limit(self, cells, side):
+        return max(1, round(cells * (0.50 * side / self.print_size.width) ** 2))
 
-        layers[:, :, -1] = merge_islands(layers[:, :, -1], preserve_wordmark=self.custom is None and self.cover is not None)
+    def clean_detail_top(self, layers):
+        from cover_strokes import SMALL_ISLAND_CELLS, merge_islands
+
+        layers[:, :, -1] = merge_islands(layers[:, :, -1], self.island_limit(SMALL_ISLAND_CELLS, max(layers.shape[:2])),
+                                         preserve_wordmark=self.custom is None and self.cover is not None)
 
     def detail_alternate(self, plan, top):
+        samples = [np.arange(size) * old // size for size, old in zip(top.shape, self.index.shape, strict=True)]
+        index = self.index[np.ix_(*samples)]
         if self.custom is not None:
             labels = self.stack_recipes[plan][self.custom.present]
             offered = [material for material in range(self.color_count)
@@ -401,10 +446,10 @@ class BudgetPlanner:
             choices = np.zeros(len(self.histogram), dtype=np.uint8)
             errors = self.custom.color_errors(labels, 0)
             choices[self.custom.present] = np.asarray(offered)[errors[offered].argmin(axis=0)]
-            return np.where(top == plan.highlight, choices[self.index], top)
+            return np.where(top == plan.highlight, choices[index], top)
         allowed = self.allowed(plan)
         allowed = allowed[self.recipes[allowed, -1] != 0]
-        alternate = self.recipes[allowed[self.bin_costs[:, allowed].argmin(axis=1)], -1][self.index]
+        alternate = self.recipes[allowed[self.bin_costs[:, allowed].argmin(axis=1)], -1][index]
         return np.where(top == 0, alternate, top)
 
     def detail_preview(self, plan, layers):
@@ -418,8 +463,7 @@ class BudgetPlanner:
     def custom_preview(self, plan, layers, *, protect):
         if protect and self.has_protected_top(plan):
             details = self.details
-            samples = (np.arange(details.preview_size) * GRID_SIDE // details.preview_size)
-            at = np.ix_(samples, samples)
+            at = details.preview_indices(layers)
             top = layers[:, :, -1]
             alternate = self.detail_alternate(plan, top)
             layers = layers[at].copy()
@@ -444,7 +488,10 @@ class BudgetPlanner:
             except (OSError, ValueError, ImageCms.PyCMSError, Image.DecompressionBombError):
                 source = None
             if source is not None and fit_source_image(source).tobytes() == self.original.tobytes():
-                outlines = follow_source_edges(top, source, WIDTH_MM, margin)
+                if self.artwork_edits != NO_ARTWORK_EDITS:
+                    source = apply_artwork_edits(fit_source_image(source, max(640, 2 * max(top.shape))), self.artwork_edits)
+                width, depth = self.footprint
+                outlines = follow_source_edges(top, source, width, margin, depth=depth)
         if protected:
             dark = plan.top.bit_length() - 1 if self.custom is None else plan.shadow
             highlight = 0 if self.custom is None else plan.highlight
@@ -464,15 +511,16 @@ class BudgetPlanner:
     def geometry_preview(self, layers, regions):
         from print_edges import surface_labels
 
-        labels, samples = surface_labels(layers[:, :, -1], regions, WIDTH_MM)
-        recipes = layers[np.ix_(samples, samples)].copy()
+        width, depth = self.footprint
+        labels, samples = surface_labels(layers[:, :, -1], regions, width, depth=depth)
+        recipes = layers[np.ix_(*samples)].copy()
         recipes[:, :, -1] = labels
         if self.custom is not None:
             return Image.fromarray(self.custom.composite(recipes[:, :, ::-1]))
         return Image.fromarray(self.swatches[recipe_numbers(recipes, self.color_count)])
 
 
-def smooth_assignments(distances, target_lab, recipes, *, bed_first=False):
+def smooth_assignments(distances, target_lab, recipes, *, bed_first=False, shape=(GRID_SIDE, GRID_SIDE), weights=None):
     labels = distances.argmin(axis=1)
     if bed_first:
         transition_weights = np.full(recipes.shape[1], 2.1 / max(1, recipes.shape[1] - 1), dtype=np.float32)
@@ -483,25 +531,30 @@ def smooth_assignments(distances, target_lab, recipes, *, bed_first=False):
     else:
         transition_weights = np.array([3.5, 1.15, 0.95, 0.85], dtype=np.float32)
         transition = (recipes[:, None] != recipes[None, :]) @ transition_weights
-    ys, xs = np.indices((GRID_SIDE, GRID_SIDE)).reshape(2, -1)
+    height, width = shape
+    ys, xs = np.indices(shape).reshape(2, -1)
     sides = []
     for dy, dx in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
         row, column = ys + dy, xs + dx
-        valid = (0 <= row) & (row < GRID_SIDE) & (0 <= column) & (column < GRID_SIDE)
-        neighbor = np.where(valid, row * GRID_SIDE + column, ys * GRID_SIDE + xs)
+        valid = (0 <= row) & (row < height) & (0 <= column) & (column < width)
+        neighbor = np.where(valid, row * width + column, ys * width + xs)
         edge_strength = np.linalg.norm(target_lab - target_lab[neighbor], axis=1)
         sides.append((neighbor, (valid / (1 + (edge_strength / 12)**2)).astype(np.float32)))
 
     subsets = [np.flatnonzero((ys + xs) % 2 == parity) for parity in (0, 1)]
     for _ in range(14):
         changes = 0
-        for subset in subsets:
-            scores = distances[subset].copy()
-            for neighbor, weight in sides:
-                scores += transition[labels[neighbor[subset]]] * weight[subset, None]
-            best = scores.argmin(axis=1)
-            changes += np.count_nonzero(labels[subset] != best)
-            labels[subset] = best
+        for parity in subsets:
+            for start in range(0, len(parity), 8192):
+                subset = parity[start:start + 8192]
+                scores = distances[subset]
+                if weights is not None:
+                    scores = scores * weights[subset, None]
+                for neighbor, weight in sides:
+                    scores += transition[labels[neighbor[subset]]] * weight[subset, None]
+                best = scores.argmin(axis=1)
+                changes += np.count_nonzero(labels[subset] != best)
+                labels[subset] = best
         if changes == 0:
             break
     return labels

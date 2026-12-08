@@ -13,6 +13,7 @@ from PIL import Image, ImageCms
 from filament_palette import DEFAULT_PALETTE, MAX_FILAMENTS, FilamentPalette
 from layer_stack import DEFAULT_STACK
 from planner import BudgetPlanner
+from print_dimensions import DEFAULT_PRINT_SIZE, fitted_image_size
 from print_coupon import ALBUM_TEST_CROP, validate_test_crop
 from project_file import ProjectSettings, load_project, save_project
 from slicer_project import default_slicer, export_standalone, export_verified, load_profile, prepare_artwork, profile_palette
@@ -78,6 +79,7 @@ def run_window(args, *, standalone=False):
             self.planner = None
             self.active = False
             self.stack = DEFAULT_STACK
+            self.print_size = DEFAULT_PRINT_SIZE
             self.settled_plan = None
             self.prepared = None
             self.viewer = None
@@ -131,6 +133,8 @@ def run_window(args, *, standalone=False):
             self.filaments_button.grid(row=0, column=3, sticky="e", padx=(7, 0))
             self.layer_button = ttk.Button(toolbar, text="Layer settings…", command=self.edit_layer_settings)
             self.layer_button.grid(row=0, column=4, sticky="e", padx=(7, 0))
+            self.size_button = ttk.Button(toolbar, text="Print size & quality…", command=self.edit_print_size)
+            self.size_button.grid(row=0, column=5, sticky="e", padx=(7, 0))
 
             controls = ttk.Frame(panel)
             controls.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 7))
@@ -154,6 +158,8 @@ def run_window(args, *, standalone=False):
             ttk.Label(preview_header, text="Predicted artwork face").pack(side="left")
             self.view_button = ttk.Button(preview_header, text="View layers…", command=self.view_layers, state="disabled")
             self.view_button.pack(side="right")
+            self.artwork_button = ttk.Button(preview_header, text="Final Artwork…", command=self.edit_artwork, state="disabled")
+            self.artwork_button.pack(side="right", padx=(6, 4))
             self.original = ttk.Label(panel, anchor="center")
             self.original.grid(row=3, column=0, sticky="nsew", padx=(0, 7))
             self.preview = ttk.Label(panel, anchor="center")
@@ -220,7 +226,8 @@ def run_window(args, *, standalone=False):
                 try:
                     palette, available = load_filaments(path, standalone=standalone)
                     if self.project_path is not None and not standalone:
-                        load_profile(path, self.palette.slots)
+                        width, depth = self.footprint()
+                        load_profile(path, self.palette.slots, width=width, depth=depth)
                         palette = self.palette
                     self.stack.layer_options(palette)
                 except APP_ERRORS as error:
@@ -231,10 +238,12 @@ def run_window(args, *, standalone=False):
                 self.apply_filaments(palette)
                 self.status.configure(text=self.profile_status())
 
-        def apply_filaments(self, palette):
-            self.stack.layer_options(palette)
+        def apply_filaments(self, palette, *, non_shading=False):
+            stack = self.stack.non_shading(palette) if non_shading else self.stack
+            stack.layer_options(palette)
             if self.planner is not None:
-                self.planner.set_palette(palette)
+                self.planner.set_stack(stack, palette=palette)
+            self.stack = stack
             self.palette = palette
             saved = {filament.slot: filament for filament in self.available_filaments}
             saved.update({filament.slot: filament for filament in palette.filaments})
@@ -263,7 +272,8 @@ def run_window(args, *, standalone=False):
 
         def load(self, path):
             try:
-                planner = BudgetPlanner(path, self.palette, self.stack, image_bytes=path.read_bytes())
+                planner = BudgetPlanner(path, self.palette, self.stack, image_bytes=path.read_bytes(),
+                                        print_size=self.print_size)
             except APP_ERRORS as error:
                 messagebox.showerror("Could not open image", str(error))
                 return
@@ -282,7 +292,8 @@ def run_window(args, *, standalone=False):
 
         def project_settings(self):
             return ProjectSettings(self.palette, self.stack, self.current_budget(),
-                                   self.planner.detail_marks, self.follow_edges.get())
+                                   self.planner.detail_marks, self.follow_edges.get(), self.print_size,
+                                   self.planner.artwork_edits)
 
         def confirm_replace(self):
             if self.planner is None or self.project_settings() == self.saved_settings:
@@ -308,7 +319,8 @@ def run_window(args, *, standalone=False):
                 return
             try:
                 name, data, settings = load_project(path)
-                planner = BudgetPlanner(Path(name), settings.palette, settings.stack, image_bytes=data)
+                planner = BudgetPlanner(Path(name), settings.palette, settings.stack, image_bytes=data,
+                                        print_size=settings.print_size, artwork_edits=settings.artwork_edits)
                 if settings.marks:
                     planner.set_detail_marks(planner.source_image(size=640), settings.marks)
                 if settings.budget >= planner.minimum_changes:
@@ -320,6 +332,7 @@ def run_window(args, *, standalone=False):
                 return
             self.project_path = path
             self.stack, self.palette = settings.stack, settings.palette
+            self.print_size = settings.print_size
             available = {f.slot: f for f in self.available_filaments}
             available.update({f.slot: f for f in self.palette.filaments})
             self.available_filaments = tuple(available.values())
@@ -358,10 +371,11 @@ def run_window(args, *, standalone=False):
         def compatible_profile(self):
             if standalone:
                 return True
-            key = self.profile, self.palette.slots
+            width, depth = self.footprint()
+            key = self.profile, self.palette.slots, width, depth
             if self.profile_check is None or self.profile_check[0] != key:
                 try:
-                    load_profile(*key)
+                    load_profile(self.profile, self.palette.slots, width=width, depth=depth)
                 except APP_ERRORS:
                     self.profile_check = (key, False)
                 else:
@@ -369,7 +383,7 @@ def run_window(args, *, standalone=False):
             return self.profile_check[1]
 
         def draw(self, widget, image):
-            photo = ImageTk.PhotoImage(image.resize((320, 320), Image.Resampling.NEAREST))
+            photo = ImageTk.PhotoImage(image.resize(fitted_image_size(image.size, 320), Image.Resampling.NEAREST))
             self.photos[widget] = photo
             widget.configure(image=photo)
 
@@ -410,6 +424,7 @@ def run_window(args, *, standalone=False):
             ready = planned and has_profile
             self.details_button.configure(state="normal" if has_image else "disabled")
             self.view_button.configure(state="normal" if planned else "disabled")
+            self.artwork_button.configure(state="normal" if planned else "disabled")
             for button in self.export_buttons:
                 button.configure(state="normal" if ready else "disabled")
             if planned and not has_profile:
@@ -444,8 +459,38 @@ def run_window(args, *, standalone=False):
 
         def show_plan(self, plan, changes, label):
             backing = f"{self.planner.backing_name(plan)} backing  ·  " if self.planner.custom is None else ""
+            width, depth = self.footprint()
             self.summary.configure(text=f"{backing}{changes} {label} changes  ·  {self.stack.total} layers"
-                                        f"{self.protection_summary(plan)}")
+                                        f"  ·  {width:g} × {depth:g} mm{self.protection_summary(plan)}")
+
+        def footprint(self):
+            return self.print_size.footprint(self.planner.source_size if self.planner is not None else (1, 1))
+
+        def edit_artwork(self):
+            if self.active or self.settled_plan is None:
+                return
+            from artwork_editor import ArtworkEditor
+
+            def apply(planner):
+                if planner is not self.planner:
+                    self.planner = planner
+                    self.invalidate_artwork()
+                    self.refresh()
+
+            ArtworkEditor(self.root, self.planner, self.current_budget(), apply)
+
+        def edit_print_size(self):
+            from print_size_editor import edit_print_size
+
+            def apply(size):
+                if self.planner is not None:
+                    self.planner.set_print_size(size)
+                self.print_size = size
+                self.invalidate_artwork()
+                self.refresh()
+
+            image_size = self.planner.source_size if self.planner is not None else (1, 1)
+            edit_print_size(self.root, self.print_size, apply, image_size=image_size)
 
         def invalidate_artwork(self):
             self.prepared = None
@@ -521,7 +566,8 @@ def run_window(args, *, standalone=False):
                 return
             if printer is not None:
                 try:
-                    load_profile(project_template, self.palette.slots)
+                    width, depth = self.footprint()
+                    load_profile(project_template, self.palette.slots, width=width, depth=depth)
                 except APP_ERRORS as error:
                     messagebox.showerror(f"Cannot export for {printer}", str(error), parent=self.root)
                     return
@@ -566,7 +612,7 @@ def run_window(args, *, standalone=False):
 
         def set_controls(self, state):
             for control in (self.open_button, self.profile_button, self.filaments_button, self.slider, self.entry,
-                            *self.export_buttons, self.edges_button, self.layer_button):
+                            *self.export_buttons, self.edges_button, self.layer_button, self.size_button):
                 control.configure(state=state)
             self.update_ready()
 
@@ -632,7 +678,7 @@ def run_cli(args, progress: Callable[[str], None] = print, *, standalone=False):
         image = planner.preview(plan)
         print(f"{planner.backing_name(plan)} backing, {plan.changes} estimated changes.")
     if args.preview:
-        image.resize((640, 640), Image.Resampling.NEAREST).save(args.preview, format="PNG")
+        image.resize(fitted_image_size(image.size, 640), Image.Resampling.NEAREST).save(args.preview, format="PNG")
         print(f"Saved preview to {args.preview}.")
 
 

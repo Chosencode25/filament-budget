@@ -8,6 +8,7 @@ from shapely import Polygon, box, contains_xy, get_parts, point_on_surface, poly
 from shapely.affinity import scale
 from shapely.geometry import LineString, shape
 
+from print_dimensions import WIDTH_MM, fitted_image_size
 from regions import small_regions
 
 
@@ -16,12 +17,14 @@ STROKE_WIDTH_MM = 0.42
 SMALL_ISLAND_CELLS = 9
 
 
-def grid_polygons(labels, material, width):
-    step = width / labels.shape[0]
+def grid_polygons(labels, material, width, *, depth=None):
+    height, columns = labels.shape
+    depth = width * height / columns if depth is None else depth
+    step_x, step_y = width / columns, depth / height
     rectangles = []
     for y, row in enumerate(labels == material):
         edges = np.flatnonzero(np.diff(np.pad(row, 1)))
-        rectangles.extend(box(left * step, y * step, right * step, (y + 1) * step)
+        rectangles.extend(box(left * step_x, y * step_y, right * step_x, (y + 1) * step_y)
                           for left, right in edges.reshape(-1, 2))
     return union_all(rectangles, grid_size=PRECISION_MM)
 
@@ -38,11 +41,12 @@ def merge_islands(top, limit=SMALL_ISLAND_CELLS, *, preserve_wordmark=False):
     return result
 
 
-def lettering_shape(image, bounds, width):
+def lettering_shape(image, bounds, width, depth=None):
     """Isolate light glyphs within a tight selection, preserving enclosed holes."""
     pixels = np.asarray(image.convert("L"))
-    step = width / image.width
-    left, top, right, bottom = np.rint(np.asarray(bounds) / step).astype(int)
+    step_x = width / image.width
+    step_y = step_x if depth is None else depth / image.height
+    left, top, right, bottom = np.rint(np.asarray(bounds) / (step_x, step_y, step_x, step_y)).astype(int)
     selection = pixels[top:bottom, left:right]
     if not selection.size or np.ptp(selection.astype(np.int16)) < 30:
         raise ValueError("Select light lettering and a little of its darker background.")
@@ -56,7 +60,7 @@ def lettering_shape(image, bounds, width):
               out=separation, where=denominator > 0)
     mask = np.zeros(pixels.shape, dtype=bool)
     mask[top:bottom, left:right] = selection > separation.argmax()
-    parts = [piece for piece in get_parts(grid_polygons(mask, True, width)) if piece.area > 0.06]
+    parts = [piece for piece in get_parts(grid_polygons(mask, True, width, depth=depth)) if piece.area > 0.06]
     result = union_all(parts).simplify(0.07, preserve_topology=True).buffer(0.055, quad_segs=2)
     if result.is_empty:
         raise ValueError("No printable lettering was found in that selection.")
@@ -64,9 +68,10 @@ def lettering_shape(image, bounds, width):
 
 
 class ProtectedDetails:
-    def __init__(self, width, lines, lettering):
+    def __init__(self, width, lines, lettering, *, depth=None):
         self.width = width
-        self.canvas = box(0, 0, width, width)
+        self.depth = width if depth is None else depth
+        self.canvas = box(0, 0, width, self.depth)
         self.lines, self.title = lines, lettering
         self.core = set_precision(self.canvas.intersection(lines.union(lettering)), PRECISION_MM)
         # Clear original white fragments immediately around the hand-drawn
@@ -75,19 +80,23 @@ class ProtectedDetails:
         margin = lines.buffer(0.24, quad_segs=2).union(self.title_margin)
         self.margin = set_precision(self.canvas.intersection(margin), PRECISION_MM)
         self.bolt_margin = self.margin.difference(self.title_margin, grid_size=PRECISION_MM)
-        self.preview_size = 480
-        coords = (np.arange(self.preview_size) + 0.5) * width / self.preview_size
-        self.core_pixels = contains_xy(self.core, coords[None, :], coords[:, None])
-        self.margin_pixels = contains_xy(self.margin, coords[None, :], coords[:, None])
-        self.title_pixels = contains_xy(self.title_margin, coords[None, :], coords[:, None])
+        self.preview_size = fitted_image_size((width, self.depth), 480)
+        sx, sy = self.preview_size
+        x = ((np.arange(sx) + 0.5) * width / sx)[None, :]
+        y = ((np.arange(sy) + 0.5) * self.depth / sy)[:, None]
+        self.core_pixels = contains_xy(self.core, x, y)
+        self.margin_pixels = contains_xy(self.margin, x, y)
+        self.title_pixels = contains_xy(self.title_margin, x, y)
 
     def geometry(self, top, alternate, dark, *, outlines=None, highlight=0):
         """Partition the full top plane into disjoint printable filament regions."""
         materials = sorted(set(top.flat) | set(alternate.flat) | {highlight, dark})
         original_regions = outlines
         if original_regions is None:
-            original_regions = {material: grid_polygons(top, material, self.width) for material in np.unique(top)}
-        alternate_regions = {material: grid_polygons(alternate, material, self.width) for material in np.unique(alternate)}
+            original_regions = {material: grid_polygons(top, material, self.width, depth=self.depth)
+                                for material in np.unique(top)}
+        alternate_regions = {material: grid_polygons(alternate, material, self.width, depth=self.depth)
+                             for material in np.unique(alternate)}
         result = []
         for material in materials:
             original = original_regions.get(material, Polygon())
@@ -114,7 +123,7 @@ class ProtectedDetails:
         points = point_on_surface(faces)
         x = np.array([point.x for point in points])
         y = np.array([point.y for point in points])
-        indices = (np.minimum((y * top.shape[0] / self.width).astype(np.intp), top.shape[0] - 1),
+        indices = (np.minimum((y * top.shape[0] / self.depth).astype(np.intp), top.shape[0] - 1),
                    np.minimum((x * top.shape[1] / self.width).astype(np.intp), top.shape[1] - 1))
         labels = top[indices].copy()
         if outlines is not None:
@@ -137,9 +146,12 @@ class ProtectedDetails:
         combined = union_all(parts, grid_size=PRECISION_MM)
         return self.canvas.symmetric_difference(combined, grid_size=PRECISION_MM).area <= 0.001
 
+    def preview_indices(self, layers):
+        width, height = self.preview_size
+        return np.ix_(np.arange(height) * layers.shape[0] // height, np.arange(width) * layers.shape[1] // width)
+
     def preview(self, layers, top, alternate, dark, colors):
-        samples = (np.arange(self.preview_size) * layers.shape[0] // self.preview_size)
-        at = np.ix_(samples, samples)
+        at = self.preview_indices(layers)
         recipe = layers[at].copy()
         recipe[:, :, 3] = np.where(self.margin_pixels, alternate[at], top[at])
         recipe[self.title_pixels, 3] = dark
@@ -157,16 +169,17 @@ class CoverStrokes(ProtectedDetails):
         super().__init__(width, self.centerline.buffer(STROKE_WIDTH_MM / 2, quad_segs=2), title)
 
 
-def details_from_marks(width, image, marks, preset):
+def details_from_marks(width, image, marks, preset, *, depth=None):
     lines = [preset.lines] if preset else []
     lettering = [preset.title] if preset else []
+    scale_factor = max(width, depth or width) / WIDTH_MM
     for kind, points in marks:
         if kind == "line":
-            trace = LineString(points).simplify(0.12)
+            trace = scale(LineString(points), scale_factor, scale_factor, origin=(0, 0)).simplify(0.12)
             lines.append(trace.buffer(STROKE_WIDTH_MM / 2, quad_segs=2))
         else:
-            lettering.append(lettering_shape(image, points, width))
+            lettering.append(lettering_shape(image, np.asarray(points) * scale_factor, width, depth))
     if not marks:
         return preset
     return ProtectedDetails(width, union_all(lines) if lines else Polygon(),
-                            union_all(lettering) if lettering else Polygon())
+                            union_all(lettering) if lettering else Polygon(), depth=depth)
