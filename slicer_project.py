@@ -35,6 +35,7 @@ MODEL_PATH = "3D/3dmodel.model"
 PART_PATH = "3D/Objects/artwork.model"
 PREVIEW_PATH = "Metadata/plate_1.png"
 PALETTE_CONFIG = "Metadata/filament_budget_palette.config"
+MODEL_SETTINGS = "Metadata/model_settings.config"
 SWAP_COUNT = re.compile(r"^;\s*total filament change(?:\s+times)?\s*[:=]\s*(\d+)\s*$", re.IGNORECASE)
 LAYER_COUNT = re.compile(r"^;\s*total layer number\s*[:=]\s*(\d+)\s*$", re.IGNORECASE)
 FILAMENT_LIST = re.compile(r"^;\s*filament:\s*(\d+(?:\s*,\s*\d+)*)\s*$", re.IGNORECASE)
@@ -201,6 +202,12 @@ def write_package(destination, model, image, *, xml_parts=(), data_parts=()):
             project.writestr(path, content)
 
 
+def add_filament_assignment(obj, number, name, slot):
+    part = ET.SubElement(obj, "part", id=str(number), subtype="normal_part")
+    ET.SubElement(part, "metadata", key="name", value=name)
+    ET.SubElement(part, "metadata", key="extruder", value=str(slot))
+
+
 def build_project(destination, title, layers, image, profile, origin, application, slots, top_regions=None, *,
                   palette=None, z_levels=Z_LEVELS, face_meshes=None):
     ET.register_namespace("", CORE)
@@ -238,9 +245,7 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
             components, core("component"),
             {production("path"): "/" + PART_PATH, "objectid": str(number), production("UUID"): str(uuid4())},
         )
-        part = ET.SubElement(obj, "part", id=str(number), subtype="normal_part")
-        ET.SubElement(part, "metadata", key="name", value=name)
-        ET.SubElement(part, "metadata", key="extruder", value=str(slots[material]))
+        add_filament_assignment(obj, number, name, slots[material])
 
     plate = ET.SubElement(settings, "plate")
     ET.SubElement(plate, "metadata", key="plater_id", value="1")
@@ -258,7 +263,7 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
     if palette is not None:
         data.append((PALETTE_CONFIG, palette.encode()))
     write_package(destination, model, image, xml_parts=(
-        ("3D/_rels/3dmodel.model.rels", part_links), (PART_PATH, geometry), ("Metadata/model_settings.config", settings),
+        ("3D/_rels/3dmodel.model.rels", part_links), (PART_PATH, geometry), (MODEL_SETTINGS, settings),
     ), data_parts=data)
 
 
@@ -280,9 +285,13 @@ def build_portable_project(destination, title, layers, image, palette, top_regio
     materials = ET.SubElement(resources, core("basematerials"), id=material_id)
     for filament in palette.filaments:
         ET.SubElement(materials, core("base"), name=filament.name, displaycolor=filament.color + "FF")
+    settings = ET.Element("config")
+    obj = ET.SubElement(settings, "object", id=assembly_id)
+    ET.SubElement(obj, "metadata", key="name", value=title)
     parts = []
     for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, palette.names, z_levels, face_meshes):
         add_mesh(resources, number, name, vertices, triangles, material=material, material_id=material_id)
+        add_filament_assignment(obj, number, name, palette.slots[material])
         parts.append(number)
 
     assembly = ET.SubElement(resources, core("object"), id=assembly_id, type="model", name=title)
@@ -291,7 +300,8 @@ def build_portable_project(destination, title, layers, image, palette, top_regio
         ET.SubElement(components, core("component"), objectid=str(number))
     build = ET.SubElement(model, core("build"))
     ET.SubElement(build, core("item"), objectid=assembly_id)
-    write_package(destination, model, image, data_parts=((PALETTE_CONFIG, palette.encode()),))
+    write_package(destination, model, image, xml_parts=((MODEL_SETTINGS, settings),),
+                  data_parts=((PALETTE_CONFIG, palette.encode()),))
 
 
 def verify_slice(project, folder, slicer, expected_layers):

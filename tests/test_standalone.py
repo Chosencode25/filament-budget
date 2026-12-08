@@ -11,7 +11,7 @@ from PIL import Image
 from filament_budget import main
 from filament_palette import DEFAULT_PALETTE
 from planner import GRID_SIDE
-from slicer_project import CONFIG, CORE, MODEL_PATH, PALETTE_CONFIG, PART_PATH, build_portable_project, profile_palette
+from slicer_project import CONFIG, CORE, MODEL_PATH, MODEL_SETTINGS, PALETTE_CONFIG, PART_PATH, build_portable_project, profile_palette
 
 
 class StandaloneTests(unittest.TestCase):
@@ -36,6 +36,7 @@ class StandaloneTests(unittest.TestCase):
                 self.assertNotIn(PART_PATH, project.namelist())
                 self.assertIn(PALETTE_CONFIG, project.namelist())
                 root = ElementTree.fromstring(project.read(MODEL_PATH))
+                settings = ElementTree.fromstring(project.read(MODEL_SETTINGS))
             palette, _ = profile_palette(destination, allow_portable=True)
             self.assertEqual(palette, DEFAULT_PALETTE)
 
@@ -47,3 +48,8 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual([part.get("pindex") for part in objects[:-1]], ["0", "1", "2", "3"])
         self.assertEqual(root.find("m:build/m:item", ns).get("objectid"), objects[-1].get("id"))
         self.assertEqual(len(objects[-1].findall("m:components/m:component", ns)), 4)
+        assignment = settings.find("object")
+        self.assertEqual(assignment.get("id"), objects[-1].get("id"))
+        parts = {part.get("id"): int(part.find("metadata[@key='extruder']").get("value"))
+                 for part in assignment.findall("part")}
+        self.assertEqual(parts, {mesh.get("id"): slot for mesh, slot in zip(objects[:-1], DEFAULT_PALETTE.slots, strict=True)})

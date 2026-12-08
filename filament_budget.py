@@ -12,9 +12,10 @@ from PIL import Image, ImageCms
 
 from filament_palette import DEFAULT_PALETTE, MAX_FILAMENTS, FilamentPalette
 from layer_stack import DEFAULT_STACK
-from planner import BudgetPlanner, load_image
+from planner import BudgetPlanner
 from print_coupon import ALBUM_TEST_CROP, validate_test_crop
-from slicer_project import default_slicer, export_standalone, export_verified, prepare_artwork, profile_palette
+from project_file import ProjectSettings, load_project, save_project
+from slicer_project import default_slicer, export_standalone, export_verified, load_profile, prepare_artwork, profile_palette
 
 
 DEFAULT_PROFILE = Path(__file__).resolve().with_name("kobra-s1-profile.3mf")
@@ -70,6 +71,9 @@ def run_window(args, *, standalone=False):
         def __init__(self, root):
             self.root = root
             self.source = None
+            self.project_path = None
+            self.saved_settings = None
+            self.profile_check = None
             self.planner = None
             self.active = False
             self.stack = DEFAULT_STACK
@@ -92,6 +96,14 @@ def run_window(args, *, standalone=False):
                 self.profile_error = str(error)
 
             root.title("Filament Budget — Standalone" if standalone else "Filament Budget")
+            menu = tk.Menu(root)
+            file_menu = tk.Menu(menu, tearoff=False)
+            file_menu.add_command(label="Open Project…", command=self.open_project)
+            file_menu.add_command(label="Save Project", command=self.save_project)
+            file_menu.add_command(label="Save Project As…", command=lambda: self.save_project(save_as=True))
+            menu.add_cascade(label="File", menu=file_menu)
+            root.configure(menu=menu)
+            root.protocol("WM_DELETE_WINDOW", self.close)
             root.minsize(700, 505)
             panel = ttk.Frame(root, padding=(18, 14))
             panel.grid(row=0, column=0, sticky="nsew")
@@ -181,7 +193,7 @@ def run_window(args, *, standalone=False):
                 filetypes=[("Images", ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.tif", "*.bmp")),
                            ("All files", "*")],
             )
-            if chosen:
+            if chosen and self.confirm_replace():
                 self.load(Path(chosen))
 
         def open_profile(self):
@@ -191,11 +203,15 @@ def run_window(args, *, standalone=False):
                 path = Path(chosen)
                 try:
                     palette, available = load_filaments(path, standalone=standalone)
+                    if self.project_path is not None and not standalone:
+                        load_profile(path, self.palette.slots)
+                        palette = self.palette
                     self.stack.layer_options(palette)
                 except APP_ERRORS as error:
                     messagebox.showerror("Could not open 3MF", str(error))
                     return
                 self.profile, self.available_filaments, self.profile_error = path, available, ""
+                self.profile_check = None
                 self.apply_filaments(palette)
                 self.status.configure(text=self.profile_status())
 
@@ -231,17 +247,110 @@ def run_window(args, *, standalone=False):
 
         def load(self, path):
             try:
-                planner = BudgetPlanner(path, self.palette, self.stack)
+                planner = BudgetPlanner(path, self.palette, self.stack, image_bytes=path.read_bytes())
             except APP_ERRORS as error:
                 messagebox.showerror("Could not open image", str(error))
                 return
-            self.planner, self.source = planner, path
+            self.project_path = None
+            self.install_planner(planner, path)
+            self.saved_settings = self.project_settings()
+
+        def install_planner(self, planner, source):
+            self.planner, self.source = planner, source
             self.invalidate_artwork()
             self.detail_source = None
-            self.file_name.configure(text=path.name)
+            self.file_name.configure(text=planner.path.name)
             self.draw(self.original, planner.original)
             self.status.configure(text=self.profile_status())
             self.refresh()
+
+        def project_settings(self):
+            return ProjectSettings(self.palette, self.stack, self.current_budget(),
+                                   self.planner.detail_marks, self.follow_edges.get())
+
+        def confirm_replace(self):
+            if self.planner is None or self.project_settings() == self.saved_settings:
+                return True
+            answer = messagebox.askyesnocancel("Unsaved project", "Save your changes before leaving this project?",
+                                               parent=self.root)
+            return self.save_project() if answer else answer is False
+
+        def close(self):
+            if not self.active and self.confirm_replace():
+                self.root.destroy()
+
+        def open_project(self):
+            if self.active:
+                return
+            selected = filedialog.askopenfilename(title="Open project",
+                                                   filetypes=[("Filament Budget projects", "*.filamentbudget")])
+            if not selected:
+                return
+            path = Path(selected)
+            same_project = self.project_path is not None and path.resolve() == self.project_path.resolve()
+            if same_project and not self.confirm_replace():
+                return
+            try:
+                name, data, settings = load_project(path)
+                planner = BudgetPlanner(Path(name), settings.palette, settings.stack, image_bytes=data)
+                if settings.marks:
+                    planner.set_detail_marks(planner.source_image(size=640), settings.marks)
+                if settings.budget >= planner.minimum_changes:
+                    planner.preview(planner.choose(settings.budget))
+            except (RuntimeError, *APP_ERRORS) as error:
+                messagebox.showerror("Could not open project", str(error), parent=self.root)
+                return
+            if not same_project and not self.confirm_replace():
+                return
+            self.project_path = path
+            self.stack, self.palette = settings.stack, settings.palette
+            available = {f.slot: f for f in self.available_filaments}
+            available.update({f.slot: f for f in self.palette.filaments})
+            self.available_filaments = tuple(available.values())
+            self.follow_edges.set(settings.follow_edges)
+            self.planner = None
+            self.budget_text.set(str(settings.budget))
+            self.install_planner(planner, None)
+            self.saved_settings = self.project_settings()
+
+        def save_project(self, *, save_as=False):
+            if self.active or self.planner is None:
+                return False
+            settings = self.project_settings()
+            if settings.budget is None:
+                messagebox.showerror("Could not save project", "Enter a valid filament-change limit.", parent=self.root)
+                return False
+            path = self.project_path
+            if path is None or save_as:
+                selected = filedialog.asksaveasfilename(
+                    title="Save project", defaultextension=".filamentbudget",
+                    initialfile=(path or self.planner.path).stem + ".filamentbudget",
+                    filetypes=[("Filament Budget projects", "*.filamentbudget")])
+                if not selected:
+                    return False
+                path = Path(selected)
+            try:
+                validate_destination(path, (self.source, self.profile))
+                save_project(path, self.planner.path.name, self.planner.image_bytes, settings)
+            except APP_ERRORS as error:
+                messagebox.showerror("Could not save project", str(error), parent=self.root)
+                return False
+            self.project_path, self.saved_settings = path, settings
+            self.status.configure(text=f"Saved {path.name}")
+            return True
+
+        def compatible_profile(self):
+            if standalone:
+                return True
+            key = self.profile, self.palette.slots
+            if self.profile_check is None or self.profile_check[0] != key:
+                try:
+                    load_profile(*key)
+                except APP_ERRORS:
+                    self.profile_check = (key, False)
+                else:
+                    self.profile_check = (key, True)
+            return self.profile_check[1]
 
         def draw(self, widget, image):
             photo = ImageTk.PhotoImage(image.resize((320, 320), Image.Resampling.NEAREST))
@@ -280,12 +389,14 @@ def run_window(args, *, standalone=False):
         def update_ready(self):
             budget = self.current_budget()
             has_image = self.planner is not None and not self.active
-            has_profile = standalone or (self.profile.is_file() and not self.profile_error)
+            has_profile = self.compatible_profile()
             planned = has_image and budget is not None and self.settled_plan is not None
             ready = planned and has_profile
             self.details_button.configure(state="normal" if has_image else "disabled")
             self.view_button.configure(state="normal" if planned else "disabled")
             self.export_button.configure(state="normal" if ready else "disabled")
+            if planned and not has_profile:
+                self.status.configure(text="Choose a printer profile that supports the selected filament slots.")
             can_test = ready and self.planner.has_protected_top(self.settled_plan)
             self.test_button.configure(state="normal" if can_test else "disabled")
 
@@ -358,7 +469,7 @@ def run_window(args, *, standalone=False):
 
             try:
                 if self.detail_source is None:
-                    self.detail_source = load_image(self.source, size=640)
+                    self.detail_source = self.planner.source_image(size=640)
                 edit_selection(self.root, self.detail_source, handler, **options)
             except APP_ERRORS as error:
                 messagebox.showerror("Could not open editor", str(error))
@@ -385,13 +496,13 @@ def run_window(args, *, standalone=False):
             suffix = "comparison-test" if test_crop is not None else f"{budget}-swaps"
             selected = filedialog.asksaveasfilename(
                 title="Save 3MF", defaultextension=".3mf", filetypes=[("3MF files", "*.3mf")],
-                initialfile=f"{self.source.stem}-{suffix}.3mf",
+                initialfile=f"{self.planner.path.stem}-{suffix}.3mf",
             )
             if not selected:
                 return
             path = Path(selected)
             try:
-                validate_destination(path, (self.source, self.profile))
+                validate_destination(path, (self.source, self.profile, self.project_path))
             except ValueError as error:
                 messagebox.showerror("Cannot save 3MF", str(error))
                 return

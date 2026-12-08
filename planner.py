@@ -199,9 +199,10 @@ def search_menus(bin_costs, histogram, color_count):
 
 
 class BudgetPlanner:
-    def __init__(self, path, palette=DEFAULT_PALETTE, stack=DEFAULT_STACK):
+    def __init__(self, path, palette=DEFAULT_PALETTE, stack=DEFAULT_STACK, *, image_bytes=None):
         self.path = path
-        self.original = load_image(path)
+        self.image_bytes = image_bytes
+        self.original = self.source_image()
         self.cover = None
         if sha256(self.original.tobytes()).hexdigest() == COVER_IMAGE_HASH:
             try:
@@ -226,6 +227,10 @@ class BudgetPlanner:
         ).astype(np.float32)
         self.bin_lab = srgb_to_lab(bins)
         self.set_palette(palette)
+
+    def source_image(self, size=GRID_SIDE):
+        source = load_source_image(BytesIO(self.image_bytes) if self.image_bytes is not None else self.path)
+        return source if size is None else fit_source_image(source, size)
 
     def set_palette(self, palette):
         custom = None
@@ -435,7 +440,7 @@ class BudgetPlanner:
 
             margin = self.details.margin if protected else None
             try:
-                source = load_source_image(self.path)
+                source = self.source_image(size=None)
             except (OSError, ValueError, ImageCms.PyCMSError, Image.DecompressionBombError):
                 source = None
             if source is not None and fit_source_image(source).tobytes() == self.original.tobytes():

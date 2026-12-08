@@ -29,6 +29,8 @@ For automatic swap verification, install OrcaSlicer and run `python filament_bud
 
 ## Export a print
 
+Use **File → Save Project** to bundle the original image and editable settings in a `.filamentbudget` file. **Open Project** rebuilds the preview from the saved settings. Use **Save Project As** for a separate copy.
+
 1. Open an image. Use **Import filament colors** to load a saved color set in the standalone edition, or start with the bundled set and edit its colors.
 2. Open **Filaments & color map**, set **Number of colors**, and choose the slicer slots, colors, and show-through values. The planner may use fewer filaments to stay within the swap limit. Each artwork layer uses up to four colors, and backing layers use up to two. Custom color maps are estimates. The bundled four-color set uses the original swatch calibration.
 3. Set the maximum filament changes. In **Layer settings**, you can set 1–64 total layers, up to 16 artwork layers, a multicolor-layer limit, and filament rules for individual layers. Prints start with 13 layers by default. Use **Protect detail** to select light lettering on the face. The verified edition also offers **Trace a line**.
