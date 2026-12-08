@@ -1,6 +1,7 @@
 """Write and locally verify a multipart slicer project."""
 
 from collections.abc import Callable
+from colorsys import rgb_to_hsv
 from dataclasses import dataclass, replace
 from io import BytesIO
 import json
@@ -179,6 +180,25 @@ def artwork_meshes(layers, top_regions, names, z_levels=Z_LEVELS, face_meshes=No
         yield material + len(names) + 1, material, f"{names[material]} artwork face", vertices, triangles
 
 
+def filament_part_names(palette, slots):
+    """Name parts from their RGB swatches, with the configured slot as a disambiguator."""
+    families = ((15, "Red"), (45, "Orange"), (72, "Yellow"), (155, "Green"),
+                (195, "Cyan"), (255, "Blue"), (290, "Purple"), (330, "Pink"), (360, "Red"))
+    names = []
+    for filament, slot in zip(palette.filaments, slots, strict=True):
+        hue, saturation, value = rgb_to_hsv(*(component / 255 for component in bytes.fromhex(filament.color[1:])))
+        if value < 0.2:
+            name = "Black"
+        elif saturation < 0.16:
+            name = "White" if value >= 0.92 else "Gray"
+        else:
+            name = next(label for end, label in families if hue * 360 < end)
+            if name == "Orange" and value < 0.6:
+                name = "Brown"
+        names.append(f"{name} (slot {slot})")
+    return tuple(names)
+
+
 def write_package(destination, model, image, *, xml_parts=(), data_parts=()):
     types = ET.Element("Types", xmlns=CONTENT_TYPES)
     for extension, content_type in (
@@ -221,7 +241,7 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
     ET.SubElement(model, core("metadata"), name="BambuStudio:3mfVersion").text = "1"
     ET.SubElement(model, core("metadata"), name="Title").text = title
     resources = ET.SubElement(model, core("resources"))
-    names = (palette or DEFAULT_PALETTE).names
+    names = filament_part_names(palette or DEFAULT_PALETTE, slots)
     assembly_id = str(len(names) * (2 if top_regions else 1) + 1)
     assembly = ET.SubElement(
         resources, core("object"), {"id": assembly_id, "type": "model", production("UUID"): str(uuid4())},
@@ -289,7 +309,8 @@ def build_portable_project(destination, title, layers, image, palette, top_regio
     obj = ET.SubElement(settings, "object", id=assembly_id)
     ET.SubElement(obj, "metadata", key="name", value=title)
     parts = []
-    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, palette.names, z_levels, face_meshes):
+    names = filament_part_names(palette, palette.slots)
+    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names, z_levels, face_meshes):
         add_mesh(resources, number, name, vertices, triangles, material=material, material_id=material_id)
         add_filament_assignment(obj, number, name, palette.slots[material])
         parts.append(number)

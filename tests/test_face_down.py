@@ -39,7 +39,8 @@ class FaceDownTests(unittest.TestCase):
                     with ZipFile(project) as archive:
                         root = ElementTree.fromstring(archive.read(PART_PATH))
                     objects = {obj.get("name"): obj for obj in root.findall(f".//{{{CORE}}}object")}
-                    names = ["Black artwork face" if outlined else "Black", "Blue", "Interstellar Violet", "White"]
+                    names = ["Black (slot 2) artwork face" if outlined else "Black (slot 2)",
+                             "Blue (slot 3)", "Purple (slot 4)", "White (slot 1)"]
                     for index, name in enumerate(names):
                         vertices = objects[name].findall(f".//{{{CORE}}}vertex")
                         bounds = [{float(v.get(axis)) for v in vertices} for axis in "xyz"]
