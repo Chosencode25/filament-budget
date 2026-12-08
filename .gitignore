@@ -5,4 +5,5 @@ __pycache__/
 *.gcode
 *.3mf
 !kobra-s1-profile.3mf
+!bambu-p3c-profile.3mf
 .filament-budget-*/

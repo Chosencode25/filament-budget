@@ -61,6 +61,8 @@ cd -- "$repo"
     --add-data "$repo/album-cover-strokes.json:." \
     --add-data "$repo/calibrated-optics.json:." \
     --add-data "$repo/calibrated-palette.json:." \
+    --add-data "$repo/kobra-s1-profile.3mf:." \
+    --add-data "$repo/bambu-p3c-profile.3mf:." \
     --add-data "$build/notices:ThirdParty" \
     filament_budget_standalone.py
 

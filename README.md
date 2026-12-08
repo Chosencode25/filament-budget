@@ -23,7 +23,9 @@ python -m pip install -r requirements.txt
 python filament_budget_standalone.py
 ```
 
-The standalone edition writes a portable multipart 3MF with the selected material colors. Open it as one multipart model in your slicer, check the material assignments, and slice it to see the actual swap count.
+The standalone edition has **Export S1…** and **Export P3C…** buttons for the Anycubic Kobra S1 and Bambu Lab P3C profiles. Open the 3MF as a project to load its filament assignments, 0.12 mm first layer, and 0.08 mm regular layers. Check the filament mapping in your slicer before printing.
+
+For other printers, use **File → Export from slicer template…** to select a saved slicer project, or **File → Export portable 3MF…** to use the active print settings in your slicer. From the standalone command line, pass `--project-template path/to/template.3mf` with `--output`.
 
 For automatic swap verification, install OrcaSlicer and run `python filament_budget.py`. On macOS it checks the standard application location. Pass `--slicer` to use a different installation.
 

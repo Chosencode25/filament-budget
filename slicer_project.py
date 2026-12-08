@@ -389,17 +389,36 @@ def artwork_for_export(planner, plan, prepared, progress, test_crop, follow_edge
 
 def export_standalone(planner, budget, destination, *,
                       progress: Callable[[str], None] = lambda _: None, test_crop=None, follow_edges=True,
-                      prepared=None, on_saved=None):
-    """Write a portable multipart model using only the planner and mesh builder."""
+                      prepared=None, on_saved=None, project_template=None):
+    """Write a portable model or a configured slicer project without running a slicer."""
     destination = Path(destination).resolve()
+    if project_template is not None:
+        template_path = Path(project_template)
+        if destination == template_path.resolve() or (
+            destination.exists() and template_path.exists() and destination.samefile(template_path)
+        ):
+            raise ValueError("Save the export to a different file from the slicer template.")
+        settings, origin, application = load_profile(template_path, planner.palette.slots)
+        if application and application.startswith("BambuStudio") and settings["printer_model"].startswith("Bambu Lab "):
+            # Bambu's equivalent of Orca's rectilinear token at 100% infill.
+            settings["sparse_infill_pattern"] = "zig-zag"
+        for filament in planner.palette.filaments:
+            settings["filament_colour"][filament.slot - 1] = filament.color
     plan = planner.choose(budget)
     if test_crop is not None and not planner.has_protected_top(plan):
         raise ValueError("A comparison needs a protected detail and a filament-change cap that allows contrast.")
     with TemporaryDirectory(prefix=".filament-budget-", dir=destination.parent) as temporary:
         project = Path(temporary) / "candidate.3mf"
         artwork = artwork_for_export(planner, plan, prepared, progress, test_crop, follow_edges)
-        build_portable_project(project, destination.stem, artwork.layers, artwork.image, planner.palette,
-                               artwork.regions, plan.changes, z_levels=artwork.z_levels, face_meshes=artwork.face_meshes)
+        if project_template is None:
+            build_portable_project(project, destination.stem, artwork.layers, artwork.image, planner.palette,
+                                   artwork.regions, plan.changes, z_levels=artwork.z_levels, face_meshes=artwork.face_meshes)
+        else:
+            if planner.has_protected_top(plan):
+                settings["wall_generator"] = "arachne"
+            build_project(project, destination.stem, artwork.layers, artwork.image, settings, origin, application,
+                          planner.palette.slots, artwork.regions, palette=planner.palette,
+                          z_levels=artwork.z_levels, face_meshes=artwork.face_meshes)
         project.replace(destination)
     if on_saved is not None:
         on_saved(artwork)

@@ -19,6 +19,7 @@ from slicer_project import default_slicer, export_standalone, export_verified, l
 
 
 DEFAULT_PROFILE = Path(__file__).resolve().with_name("kobra-s1-profile.3mf")
+P3C_PROFILE = DEFAULT_PROFILE.with_name("bambu-p3c-profile.3mf")
 APP_ERRORS = (OSError, ValueError, Image.DecompressionBombError, ImageCms.PyCMSError, subprocess.SubprocessError)
 
 
@@ -101,6 +102,10 @@ def run_window(args, *, standalone=False):
             file_menu.add_command(label="Open Project…", command=self.open_project)
             file_menu.add_command(label="Save Project", command=self.save_project)
             file_menu.add_command(label="Save Project As…", command=lambda: self.save_project(save_as=True))
+            if standalone:
+                file_menu.add_separator()
+                file_menu.add_command(label="Export portable 3MF…", command=self.export)
+                file_menu.add_command(label="Export from slicer template…", command=self.export_project)
             menu.add_cascade(label="File", menu=file_menu)
             root.configure(menu=menu)
             root.protocol("WM_DELETE_WINDOW", self.close)
@@ -172,8 +177,19 @@ def run_window(args, *, standalone=False):
             footer.columnconfigure(0, weight=1)
             self.status = ttk.Label(footer, text=self.profile_status(), wraplength=460)
             self.status.grid(row=0, column=0, sticky="w")
-            self.export_button = ttk.Button(footer, text=export_label, command=self.export, state="disabled")
-            self.export_button.grid(row=0, column=1, sticky="e")
+            export_controls = ttk.Frame(footer)
+            export_controls.grid(row=0, column=1, sticky="e")
+            if standalone:
+                choices = (("Export S1…", DEFAULT_PROFILE, "S1"), ("Export P3C…", P3C_PROFILE, "P3C"))
+                self.export_buttons = [
+                    ttk.Button(export_controls, text=label, state="disabled",
+                               command=lambda path=path, name=name: self.export(project_template=path, printer=name))
+                    for label, path, name in choices
+                ]
+            else:
+                self.export_buttons = [ttk.Button(export_controls, text=export_label, command=self.export, state="disabled")]
+            for button in self.export_buttons:
+                button.pack(side="left", padx=(6, 0))
             root.after(80, self.check_export)
             if args.image:
                 self.load(args.image)
@@ -394,7 +410,8 @@ def run_window(args, *, standalone=False):
             ready = planned and has_profile
             self.details_button.configure(state="normal" if has_image else "disabled")
             self.view_button.configure(state="normal" if planned else "disabled")
-            self.export_button.configure(state="normal" if ready else "disabled")
+            for button in self.export_buttons:
+                button.configure(state="normal" if ready else "disabled")
             if planned and not has_profile:
                 self.status.configure(text="Choose a printer profile that supports the selected filament slots.")
             can_test = ready and self.planner.has_protected_top(self.settled_plan)
@@ -489,11 +506,28 @@ def run_window(args, *, standalone=False):
 
             self.open_editor(apply, crop=True, initial_crop=ALBUM_TEST_CROP if self.planner.cover else None)
 
-        def export(self, *, test_crop=None):
+        def export_project(self):
+            if self.active or self.settled_plan is None:
+                return
+            selected = filedialog.askopenfilename(
+                title="Choose a Bambu Studio or OrcaSlicer project template",
+                filetypes=[("Slicer projects", "*.3mf")], parent=self.root)
+            if selected:
+                self.export(project_template=Path(selected))
+
+        def export(self, *, test_crop=None, project_template=None, printer=None):
             budget = self.current_budget()
             if budget is None or self.settled_plan is None or self.active:
                 return
+            if printer is not None:
+                try:
+                    load_profile(project_template, self.palette.slots)
+                except APP_ERRORS as error:
+                    messagebox.showerror(f"Cannot export for {printer}", str(error), parent=self.root)
+                    return
             suffix = "comparison-test" if test_crop is not None else f"{budget}-swaps"
+            if printer is not None:
+                suffix = f"{suffix}-{printer}"
             selected = filedialog.asksaveasfilename(
                 title="Save 3MF", defaultextension=".3mf", filetypes=[("3MF files", "*.3mf")],
                 initialfile=f"{self.planner.path.stem}-{suffix}.3mf",
@@ -502,7 +536,7 @@ def run_window(args, *, standalone=False):
                 return
             path = Path(selected)
             try:
-                validate_destination(path, (self.source, self.profile, self.project_path))
+                validate_destination(path, (self.source, self.profile, self.project_path, project_template))
             except ValueError as error:
                 messagebox.showerror("Cannot save 3MF", str(error))
                 return
@@ -517,11 +551,12 @@ def run_window(args, *, standalone=False):
             def worker():
                 try:
                     saved = []
+                    options = {"project_template": project_template} if standalone else {}
                     result = export_artwork(
                         planner, budget, path, profile, slicer,
                         standalone=standalone,
                         progress=lambda message: self.messages.put(("progress", message)),
-                        test_crop=test_crop, follow_edges=follow_edges, prepared=prepared, on_saved=saved.append,
+                        test_crop=test_crop, follow_edges=follow_edges, prepared=prepared, on_saved=saved.append, **options,
                     )
                     self.messages.put(("test" if test_crop is not None else "done", (path, result, saved[0])))
                 except (AssertionError, RuntimeError, *APP_ERRORS) as error:
@@ -531,7 +566,7 @@ def run_window(args, *, standalone=False):
 
         def set_controls(self, state):
             for control in (self.open_button, self.profile_button, self.filaments_button, self.slider, self.entry,
-                            self.export_button, self.edges_button, self.layer_button):
+                            *self.export_buttons, self.edges_button, self.layer_button):
                 control.configure(state=state)
             self.update_ready()
 
@@ -577,16 +612,18 @@ def run_cli(args, progress: Callable[[str], None] = print, *, standalone=False):
     palette, _ = load_filaments(args.profile, args.slots, standalone=standalone)
     planner = BudgetPlanner(args.image, palette)
     plan = planner.choose(args.max_swaps)
+    template = getattr(args, "project_template", None)
+    options = {"project_template": template} if standalone else {}
     if args.output:
-        sources = (args.image, args.profile, args.preview)
+        sources = (args.image, args.profile, args.preview, template)
         validate_destination(args.output, sources)
     if args.preview:
-        validate_destination(args.preview, (args.image, args.profile))
+        validate_destination(args.preview, (args.image, args.profile, template))
     if args.output:
         plan, image, layers, changes = export_artwork(
             planner, args.max_swaps, args.output, args.profile, getattr(args, "slicer", None),
             standalone=standalone, progress=progress,
-            test_crop=args.test_crop, follow_edges=not args.grid_edges,
+            test_crop=args.test_crop, follow_edges=not args.grid_edges, **options,
         )
         count_label = "estimated" if standalone else "verified"
         layer_label = "planned layers" if standalone else "layers"
@@ -612,11 +649,15 @@ def main(*, standalone=False):
     parser.add_argument("--grid-edges", action="store_true", help="keep the original grid outlines for full-size export")
     profile_help = "3MF file to import filament colors from" if standalone else "3MF slicer project with filament presets"
     parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help=profile_help)
-    if not standalone:
+    if standalone:
+        parser.add_argument("--project-template", type=Path, help="save printer settings from a slicer project in the exported 3MF")
+    else:
         parser.add_argument("--slicer", default=default_slicer(), help="path to the OrcaSlicer executable")
     parser.add_argument("--slots", type=int, nargs="+", metavar="SLOT",
                         help=f"choose 1 to {MAX_FILAMENTS} slots from the printer project")
     args = parser.parse_args()
+    if getattr(args, "project_template", None) and not args.output:
+        parser.error("--project-template requires --output")
     if (args.output or args.preview) and not args.image:
         parser.error("--image is required for command-line output")
     if args.test_crop is not None and (not args.output or not args.image):
