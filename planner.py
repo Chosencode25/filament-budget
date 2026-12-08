@@ -4,12 +4,11 @@ from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
 from io import BytesIO
-from itertools import permutations
 import numpy as np
 from PIL import Image, ImageCms, ImageOps
 
 from color_math import distance_matrix, srgb_to_lab
-from filament_palette import DEFAULT_PALETTE, RECIPES, generate_map
+from filament_palette import DEFAULT_PALETTE, generate_map, layer_recipes
 from print_dimensions import BACKING_LAYER_COUNT
 from regions import small_regions
 
@@ -20,6 +19,7 @@ GRID_SIDE = 160
 COVER_IMAGE_HASH = "3fdcb8381c83599b5396dc48d4f3b4707760b27e73fae0785fe479ce814bd222"
 LOWER_ISLAND_CELLS = 6
 LOWER_ISLAND_MAX_COLOR_LOSS = 6
+ART_LAYER_COLOR_LIMIT = 4
 
 
 @dataclass(frozen=True)
@@ -64,18 +64,18 @@ def fit_source_image(source, size=GRID_SIDE):
     return result
 
 
-def recipe_numbers(layers):
-    base, bottom, middle, top = layers.transpose(2, 0, 1)
-    return (base == 3) * 64 + top * 16 + middle * 4 + bottom
+def recipe_numbers(layers, color_count):
+    base, bottom, middle, top = np.moveaxis(layers.astype(np.intp), -1, 0)
+    return (((base != 0) * color_count + top) * color_count + middle) * color_count + bottom
 
 
-def clean_lower_islands(layers, color_costs, rows, columns, weights):
+def clean_lower_islands(layers, color_costs, rows, columns, weights, color_count):
     """Consolidate small buried islands when a neighbor keeps a similar visible color."""
     pixel_rows = rows.reshape(layers.shape[:2])
     weights = weights.reshape(layers.shape[:2])
-    for layer_number, recipe_stride in ((1, 1), (2, 4)):
+    for layer_number, recipe_stride in ((1, 1), (2, color_count)):
         layer = layers[:, :, layer_number]
-        components = list(small_regions(layer, LOWER_ISLAND_CELLS))
+        components = list(small_regions(layer, LOWER_ISLAND_CELLS, color_count=color_count))
         if not components:
             continue
         cells, boundary_edges = zip(*components)
@@ -84,8 +84,8 @@ def clean_lower_islands(layers, color_costs, rows, columns, weights):
         group = np.repeat(np.arange(len(sizes)), sizes)
         y, x = np.concatenate(cells).T
 
-        original = recipe_numbers(layers)[y, x]
-        candidates = original[:, None] + (np.arange(4) - layer[y, x, None]) * recipe_stride
+        original = recipe_numbers(layers, color_count)[y, x]
+        candidates = original[:, None] + (np.arange(color_count) - layer[y, x, None]) * recipe_stride
         errors = color_costs[pixel_rows[y, x, None], columns[candidates]]
         original_error = color_costs[pixel_rows[y, x], columns[original]]
         loss = np.zeros(edges.shape)
@@ -101,9 +101,10 @@ def clean_lower_islands(layers, color_costs, rows, columns, weights):
 def subset_minimum(data, axis):
     """Find minimum over every color subset while sharing intermediate results."""
     values = np.moveaxis(data, axis, -1)
-    best = np.empty((*values.shape[:-1], 16), dtype=values.dtype)
+    count = 1 << values.shape[-1]
+    best = np.empty((*values.shape[:-1], count), dtype=values.dtype)
     best[..., 0] = np.inf
-    for mask in range(1, 16):
+    for mask in range(1, count):
         first_bit = mask & -mask
         np.minimum(
             best[..., mask ^ first_bit],
@@ -114,31 +115,86 @@ def subset_minimum(data, axis):
 
 
 @cache
-def estimated_menu_changes():
-    """Precompute the cheapest sequence for every backing and art layer menu."""
-    transitions = np.full((16, 4, 4), 99, dtype=np.int16)
-    for mask in range(1, 16):
-        allowed = [filament for filament in range(4) if mask & (1 << filament)]
-        for sequence in permutations(allowed):
-            for incoming in range(4):
-                outgoing = sequence[-1]
-                cost = len(sequence) - 1 + (incoming != sequence[0])
-                transitions[mask, incoming, outgoing] = min(transitions[mask, incoming, outgoing], cost)
+def menu_transitions(color_count):
+    bits = 1 << np.arange(color_count)
+    members = (np.arange(1 << color_count)[:, None] & bits) != 0
+    sizes = members.sum(axis=1)[:, None, None]
+    # A layer's first and last colors can coincide only on a single-color layer.
+    same_color = np.eye(color_count, dtype=bool)
+    can_start_with_incoming = members[:, :, None] & (same_color == (sizes == 1))
+    transitions = np.where(members[:, None, :], sizes - can_start_with_incoming, 100).astype(np.int16)
+    backing_masks = (1, bits[-1], 1 | bits[-1]) if color_count > 1 else (1,)
+    backings = transitions[list(backing_masks)]
+    backing_cost = backings
+    for _ in range(BACKING_LAYER_COUNT - 1):
+        backing_cost = (backing_cost[:, :, :, None] + backings[:, None, :, :]).min(axis=2)
+    return transitions, backing_cost.min(axis=-1)
 
-    top, middle, bottom = np.indices((15, 15, 15)).reshape(3, -1) + 1
+
+def menu_changes(menus, color_count):
+    transitions, backing_costs = menu_transitions(color_count)
+    backing, top, middle, bottom = menus.T
     # The bed-facing artwork prints first, followed by the backing layers.
-    artwork_cost = np.zeros((len(top), 4), dtype=np.int16)
+    artwork_cost = np.zeros((len(top), color_count), dtype=np.int16)
     for layer in (top, middle, bottom):
         artwork_cost = (artwork_cost[:, :, None] + transitions[layer]).min(axis=1)
-    results = []
-    for backing in (1, 8, 9):
-        transition = transitions[backing]
-        backing_cost = transition
-        for _ in range(BACKING_LAYER_COUNT - 1):
-            backing_cost = (backing_cost[:, :, None] + transition).min(axis=1)
-        costs = (artwork_cost[:, :, None] + backing_cost).min(axis=1)
-        results.append(costs.min(axis=1).reshape(15, 15, 15))
-    return np.stack(results)
+    return (artwork_cost + backing_costs[backing]).min(axis=1)
+
+
+@cache
+def exact_menus(color_count):
+    masks = (1 << color_count) - 1
+    menus = np.indices((1 if color_count == 1 else 3, masks, masks, masks)).reshape(4, -1).T
+    menus[:, 1:] += 1
+    return menus, menu_changes(menus, color_count)
+
+
+def search_menus(bin_costs, histogram, color_count):
+    """Grow a bounded set of menus from all single-color-per-layer starting points."""
+    bits = tuple(1 << index for index in range(color_count))
+    masks = [np.flatnonzero(mask & np.asarray(bits)) for mask in range(1 << color_count)]
+    # Keep the histogram axis contiguous for scoring each selected recipe.
+    present = histogram > 0
+    weights = histogram[present] / histogram.sum()
+    costs = np.ascontiguousarray(bin_costs[present].T).reshape(2, color_count, color_count, color_count, -1)
+    backing_options = ((0,), (1,), (0, 1))
+    best = {}
+    # Evaluate each backing with every possible single-color choice on the three art layers.
+    indexes = np.indices((3, color_count, color_count, color_count)).reshape(4, -1).T
+    indexes[:, 1:] = np.asarray(bits)[indexes[:, 1:]]
+    candidates = set(map(tuple, indexes.tolist()))
+    seen = set()
+    for _ in range(3 * (ART_LAYER_COLOR_LIMIT - 1) + 1):
+        if not candidates:
+            break
+        batch = sorted(candidates)
+        seen.update(candidates)
+        changes = menu_changes(np.asarray(batch), color_count)
+        beam = {}
+        for menu, change in zip(batch, changes, strict=True):
+            backing, top, middle, bottom = menu
+            selected = costs[np.ix_(backing_options[backing], masks[top], masks[middle], masks[bottom])]
+            error = float(selected.reshape(-1, len(weights)).min(axis=0) @ weights)
+            # Track protected-compatible menus independently so light details stay available.
+            group = (int(change), bool(top & 1 and top != 1))
+            rank = (error, menu)
+            if group not in best or rank < best[group]:
+                best[group] = rank
+            if group not in beam or rank < beam[group]:
+                beam[group] = rank
+        candidates = set()
+        for _, menu in beam.values():
+            for layer in (1, 2, 3):
+                if menu[layer].bit_count() == ART_LAYER_COLOR_LIMIT:
+                    continue
+                for bit in bits:
+                    if not menu[layer] & bit:
+                        candidates.add((*menu[:layer], menu[layer] | bit, *menu[layer + 1:]))
+        candidates.difference_update(seen)
+
+    ranked = sorted((menu, change, score) for (change, _), (score, menu) in best.items())
+    menus, changes, scores = zip(*ranked)
+    return np.asarray(menus), np.asarray(changes), np.asarray(scores)
 
 
 class BudgetPlanner:
@@ -156,7 +212,6 @@ class BudgetPlanner:
         self.details = self.cover
         self.detail_marks = ()
         self.previews = {}
-        self.recipes = RECIPES
         self.target_lab = srgb_to_lab(np.asarray(self.original).reshape(-1, 3))
         # Bright details get some extra weight, including light lettering and
         # lightning on the reference artwork.
@@ -168,30 +223,38 @@ class BudgetPlanner:
             self.index.ravel(), weights=self.weights, minlength=len(bins)
         ).astype(np.float32)
         self.bin_lab = srgb_to_lab(bins)
-        self.changes = estimated_menu_changes()
-        self.max_estimate = int(self.changes.max())
         self.set_palette(palette)
 
     def set_palette(self, palette):
         self.palette = palette
+        self.color_count = count = len(palette.filaments)
+        self.recipes = layer_recipes(count)
         self.swatches = generate_map(palette)
         self.palette_lab = srgb_to_lab(self.swatches)
         self.bin_costs = distance_matrix(self.bin_lab, self.palette_lab)
         self.previews.clear()
 
-        subset_costs = self.bin_costs.reshape(len(self.bin_lab), 2, 4, 4, 4)
-        for axis in (2, 3, 4):
-            subset_costs = subset_minimum(subset_costs, axis)
-        light = subset_costs[:, 0, 1:, 1:, 1:]
-        dark = subset_costs[:, 1, 1:, 1:, 1:]
-        self.scores = np.stack([
-            np.einsum("i,ijkl->jkl", self.histogram, mode) / self.histogram.sum()
-            for mode in (light, dark, np.minimum(light, dark))
-        ])
+        if count <= ART_LAYER_COLOR_LIMIT:
+            self.menus, self.changes = exact_menus(count)
+            subset_costs = self.bin_costs.reshape(len(self.bin_lab), -1, count, count, count)
+            for axis in (2, 3, 4):
+                subset_costs = subset_minimum(subset_costs, axis)
+            light = subset_costs[:, 0, 1:, 1:, 1:]
+            modes = (light,)
+            if count > 1:
+                dark = subset_costs[:, 1, 1:, 1:, 1:]
+                modes = (light, dark, np.minimum(light, dark))
+            self.scores = np.concatenate([
+                np.einsum("i,ijkl->jkl", self.histogram, mode).ravel() / self.histogram.sum()
+                for mode in modes
+            ])
+        else:
+            self.menus, self.changes, self.scores = search_menus(self.bin_costs, self.histogram, count)
+        self.max_estimate = int(self.changes.max())
         self.update_budget_plans()
 
     def backing_name(self, plan):
-        light, _, _, dark = self.palette.names
+        light, dark = self.palette.names[0], self.palette.names[-1]
         return (light, dark, f"{light} and {dark}")[plan.backing]
 
     def set_detail_marks(self, image, marks):
@@ -207,18 +270,18 @@ class BudgetPlanner:
 
     def update_budget_plans(self):
         self.budget_plans = []
-        top_masks = np.arange(1, 16)[None, :, None, None]
+        top_masks = self.menus[:, 1]
         supports_highlights = (top_masks & 1 != 0) & (top_masks != 1)
         for budget in range(self.max_estimate + 1):
             fits_budget = self.changes <= budget
             if self.details is not None and (fits_budget & supports_highlights).any():
                 fits_budget &= supports_highlights
             feasible = np.where(fits_budget, self.scores, np.inf)
-            indices = np.unravel_index(feasible.argmin(), self.scores.shape)
-            base, top, middle, bottom = (int(value) for value in indices)
-            actual = int(self.changes[indices])
+            index = feasible.argmin()
+            base, top, middle, bottom = map(int, self.menus[index])
+            actual = int(self.changes[index])
             self.budget_plans.append(
-                Plan(base, top + 1, middle + 1, bottom + 1, actual, float(self.scores[indices]))
+                Plan(base, top, middle, bottom, actual, float(self.scores[index]))
             )
 
     def choose(self, budget):
@@ -227,10 +290,10 @@ class BudgetPlanner:
         return self.budget_plans[min(budget, self.max_estimate)]
 
     def allowed(self, plan):
-        base, bottom, middle, top = self.recipes.T
+        base, bottom, middle, top = self.recipes.astype(np.uint16).T
         allowed = (((1 << top) & plan.top) != 0) & (((1 << middle) & plan.middle) != 0) & (((1 << bottom) & plan.bottom) != 0)
         if plan.backing != 2:
-            allowed &= base == (0, 3)[plan.backing]
+            allowed &= base == (0, self.color_count - 1)[plan.backing]
         return np.flatnonzero(allowed)
 
     def preview(self, plan):
@@ -239,12 +302,12 @@ class BudgetPlanner:
         allowed = self.allowed(plan)
         chosen = allowed[self.bin_costs[:, allowed].argmin(axis=1)]
         layers = self.recipes[chosen[self.index]]
-        clean_lower_islands(layers, self.bin_costs, self.index, np.arange(len(self.swatches)), self.weights)
+        clean_lower_islands(layers, self.bin_costs, self.index, np.arange(len(self.swatches)), self.weights, self.color_count)
         if self.has_protected_top(plan):
             self.clean_detail_top(layers)
             image = self.detail_preview(plan, layers)
         else:
-            image = Image.fromarray(self.swatches[recipe_numbers(layers)])
+            image = Image.fromarray(self.swatches[recipe_numbers(layers, self.color_count)])
         self.previews[plan] = image
         return image
 
@@ -257,11 +320,11 @@ class BudgetPlanner:
         layers = subset[local_labels].reshape(GRID_SIDE, GRID_SIDE, 4)
         columns = np.full(len(self.swatches), -1)
         columns[allowed] = np.arange(len(allowed))
-        clean_lower_islands(layers, costs, np.arange(GRID_SIDE ** 2), columns, self.weights)
+        clean_lower_islands(layers, costs, np.arange(GRID_SIDE ** 2), columns, self.weights, self.color_count)
         if protected:
             self.clean_detail_top(layers)
             return layers, self.detail_preview(plan, layers)
-        image = Image.fromarray(self.swatches[recipe_numbers(layers)])
+        image = Image.fromarray(self.swatches[recipe_numbers(layers, self.color_count)])
         return layers, image
 
     def has_protected_top(self, plan):
@@ -281,8 +344,9 @@ class BudgetPlanner:
     def detail_preview(self, plan, layers):
         top = layers[:, :, -1]
         alternate = self.detail_alternate(plan, top)
-        colors = self.swatches.reshape(2, 4, 4, 4, 3)
-        dark = max(material for material in (1, 2, 3) if (1 << material) & plan.top)
+        count = self.color_count
+        colors = self.swatches.reshape(2, count, count, count, 3)
+        dark = plan.top.bit_length() - 1
         return Image.fromarray(self.details.preview(layers, top, alternate, dark, colors))
 
     def top_geometry(self, plan, layers, *, follow_edges=False):
@@ -303,7 +367,7 @@ class BudgetPlanner:
             if source is not None and fit_source_image(source).tobytes() == self.original.tobytes():
                 outlines = follow_source_edges(top, source, WIDTH_MM, margin)
         if protected:
-            dark = max(material for material in (1, 2, 3) if (1 << material) & plan.top)
+            dark = plan.top.bit_length() - 1
             alternate = self.detail_alternate(plan, top)
             if outlines is not None:
                 try:
@@ -323,7 +387,7 @@ class BudgetPlanner:
         labels, samples = surface_labels(layers[:, :, -1], regions, WIDTH_MM)
         recipes = layers[np.ix_(samples, samples)].copy()
         recipes[:, :, -1] = labels
-        return Image.fromarray(self.swatches[recipe_numbers(recipes)])
+        return Image.fromarray(self.swatches[recipe_numbers(recipes, self.color_count)])
 
 
 def smooth_assignments(distances, target_lab, recipes):

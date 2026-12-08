@@ -1,6 +1,6 @@
 # Filament Budget
 
-Filament Budget turns an image into a four-filament, face-down 3D print. It generates a color map for the selected filaments and uses it to plan artwork under an estimated swap limit.
+Filament Budget turns an image into a face-down 3D print using up to nine filaments. It generates a color map for the selected filaments and uses it to plan artwork under an estimated swap limit.
 
 ## Download for Mac
 
@@ -23,14 +23,14 @@ python -m pip install -r requirements.txt
 python filament_budget_standalone.py
 ```
 
-The standalone edition writes a portable multipart 3MF with the four material colors. Open it as one multipart model in your slicer, check the material assignments, and slice it to see the actual swap count.
+The standalone edition writes a portable multipart 3MF with the selected material colors. Open it as one multipart model in your slicer, check the material assignments, and slice it to see the actual swap count.
 
 For automatic swap verification, install OrcaSlicer and run `python filament_budget.py`. On macOS it checks the standard application location. Pass `--slicer` to use a different installation.
 
 ## Export a print
 
 1. Open an image. Use **Import filament colors** to load a saved color set in the standalone edition, or start with the bundled set and edit its colors.
-2. Open **Filaments & color map** to choose four slicer slots and set their colors and show-through values. Custom color maps are estimates. The bundled set uses the original swatch calibration.
+2. Open **Filaments & color map**, set **Number of colors**, and choose the slicer slots, colors, and show-through values. The planner may use fewer filaments to stay within the swap limit. Each artwork layer uses up to four colors, and backing layers use up to two. Custom color maps are estimates. The bundled four-color set uses the original swatch calibration.
 3. Set the maximum filament changes. Use **Protect detail** to select light lettering on the face. The verified edition also offers **Trace a line**.
 4. Select **Export 3MF**. The artwork faces the build plate and reads correctly after you flip the finished piece over.
 

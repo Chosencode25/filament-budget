@@ -113,7 +113,7 @@ class ProtectedDetails:
         recipe[:, :, 3] = np.where(self.margin_pixels, alternate[at], top[at])
         recipe[self.title_pixels, 3] = dark
         recipe[self.core_pixels, 3] = 0
-        backing = (recipe[:, :, 0] == 3).astype(np.intp)
+        backing = (recipe[:, :, 0] == colors.shape[1] - 1).astype(np.intp)
         return colors[backing, recipe[:, :, 3], recipe[:, :, 2], recipe[:, :, 1]]
 
 

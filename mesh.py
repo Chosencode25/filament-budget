@@ -1,4 +1,4 @@
-"""Convert the four registered filament masks into closed triangle meshes."""
+"""Convert the registered filament masks into closed triangle meshes."""
 
 from collections import Counter, defaultdict
 

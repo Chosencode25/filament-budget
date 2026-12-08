@@ -3,7 +3,7 @@
 import numpy as np
 
 
-def small_regions(layer, limit):
+def small_regions(layer, limit, *, color_count=0):
     """Yield small components and the boundary edges they share with larger ones."""
     if layer.min() == layer.max():
         return
@@ -36,4 +36,4 @@ def small_regions(layer, limit):
         adjacent = [colors[neighbor] for neighbor in edges if sizes[regions[neighbor]] > limit]
         if adjacent:
             rows, columns = np.divmod(cells, stride)
-            yield np.column_stack((rows - 1, columns - 1)), np.bincount(adjacent, minlength=4)
+            yield np.column_stack((rows - 1, columns - 1)), np.bincount(adjacent, minlength=color_count)

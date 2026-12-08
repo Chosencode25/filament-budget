@@ -10,7 +10,7 @@ from threading import Thread
 
 from PIL import Image, ImageCms
 
-from filament_palette import DEFAULT_PALETTE
+from filament_palette import DEFAULT_PALETTE, MAX_FILAMENTS, FilamentPalette
 from planner import BudgetPlanner, load_image
 from print_coupon import ALBUM_TEST_CROP, validate_test_crop
 from slicer_project import default_slicer, export_standalone, export_verified, profile_palette
@@ -22,8 +22,14 @@ APP_ERRORS = (OSError, ValueError, Image.DecompressionBombError, ImageCms.PyCMSE
 
 def load_filaments(path, slots=None, *, standalone=False):
     reference = path.resolve() == DEFAULT_PROFILE.resolve()
-    if standalone and reference and slots is None:
-        return DEFAULT_PALETTE, DEFAULT_PALETTE.filaments
+    if standalone and reference:
+        available = DEFAULT_PALETTE.filaments
+        if slots is None or tuple(slots) == DEFAULT_PALETTE.slots:
+            return DEFAULT_PALETTE, available
+        by_slot = {filament.slot: filament for filament in available}
+        if not set(slots) <= by_slot.keys():
+            raise ValueError("Import a 3MF with those filament slots using --profile, or add colors in the app.")
+        return FilamentPalette.custom(by_slot[slot] for slot in slots), available
     return profile_palette(path, slots, reference=reference, allow_portable=standalone)
 
 
@@ -151,7 +157,7 @@ def run_window(args, *, standalone=False):
             if standalone:
                 return "Portable 3MF  ·  Check the actual change count in your slicer"
             if not self.profile.is_file():
-                return "Choose a saved 3MF project with the four filament slots."
+                return "Choose a saved 3MF project with your printer and filament slots."
             if self.profile_error:
                 return self.profile_error
             return f"Printer profile  ·  {self.profile.name}"
@@ -180,15 +186,19 @@ def run_window(args, *, standalone=False):
                 self.status.configure(text=self.profile_status())
 
         def apply_filaments(self, palette):
-            self.palette = palette
             if self.planner is not None:
                 self.planner.set_palette(palette)
+            self.palette = palette
+            saved = {filament.slot: filament for filament in self.available_filaments}
+            saved.update({filament.slot: filament for filament in palette.filaments})
+            self.available_filaments = tuple(saved.values())
             self.refresh()
 
         def edit_filaments(self):
             from palette_editor import edit_palette
 
-            edit_palette(self.root, self.palette, self.available_filaments, self.apply_filaments)
+            edit_palette(self.root, self.palette, self.available_filaments, self.apply_filaments,
+                         allow_custom_slots=standalone)
 
         def load(self, path):
             try:
@@ -388,12 +398,12 @@ def main(*, standalone=False):
     parser.add_argument("--test-crop", type=float, nargs=4, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
                         help="export a same-scale comparison using crop coordinates in millimeters")
     parser.add_argument("--grid-edges", action="store_true", help="keep the original grid outlines for full-size export")
-    profile_help = "3MF file to import filament colors from" if standalone else "3MF slicer project with four filament presets"
+    profile_help = "3MF file to import filament colors from" if standalone else "3MF slicer project with filament presets"
     parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help=profile_help)
     if not standalone:
         parser.add_argument("--slicer", default=default_slicer(), help="path to the OrcaSlicer executable")
-    parser.add_argument("--slots", type=int, nargs=4, metavar=("SLOT1", "SLOT2", "SLOT3", "SLOT4"),
-                        help="use these four slots from the printer project")
+    parser.add_argument("--slots", type=int, nargs="+", metavar="SLOT",
+                        help=f"choose 1 to {MAX_FILAMENTS} slots from the printer project")
     args = parser.parse_args()
     if (args.output or args.preview) and not args.image:
         parser.error("--image is required for command-line output")

@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image
 
 from mesh import make_face_mesh, make_mesh, verify_mesh
-from filament_palette import DEFAULT_PALETTE, DEFAULT_SLOTS, HEX_COLOR, Filament, FilamentPalette
+from filament_palette import DEFAULT_PALETTE, DEFAULT_SLOTS, HEX_COLOR, MAX_FILAMENTS, Filament, FilamentPalette
 from planner import WIDTH_MM
 from print_dimensions import ART_LAYER_COUNT, BACKING_LAYER_COUNT, FIRST_LAYER_LINE_WIDTH_MM, FIRST_LAYER_MM, LAYER_MM
 
@@ -44,18 +44,18 @@ def default_slicer():
     return shutil.which("orca-slicer") or (str(app) if app.is_file() else None)
 
 
-def load_profile(path, slots):
+def load_profile(path, slots=None):
     try:
         with ZipFile(path) as project:
             settings = json.loads(project.read(CONFIG))
             source_model = ET.fromstring(project.read(MODEL_PATH))
     except (BadZipFile, KeyError, json.JSONDecodeError, ET.ParseError) as error:
-        raise ValueError("Choose a 3MF slicer project saved with your printer and four filament presets.") from error
+        raise ValueError("Choose a 3MF slicer project saved with your printer and filament presets.") from error
     application = source_model.findtext(f"{core('metadata')}[@name='Application']")
 
-    if len(set(slots)) != 4 or min(slots) < 1:
-        raise ValueError("Enter four distinct positive slicer filament slots.")
-    if len(settings.get("filament_colour", [])) < max(slots):
+    if slots is not None and (not 1 <= len(slots) <= MAX_FILAMENTS or len(set(slots)) != len(slots) or min(slots) < 1):
+        raise ValueError(f"Enter 1 to {MAX_FILAMENTS} distinct positive slicer filament slots.")
+    if len(settings.get("filament_colour", [])) < (max(slots) if slots is not None else 1):
         raise ValueError("The selected project does not have enough configured filaments.")
     if not settings.get("printer_model"):
         raise ValueError("The selected project does not contain a printer profile.")
@@ -98,12 +98,16 @@ def profile_palette(path, slots=None, *, reference=False, allow_portable=False):
                 names = project.namelist()
                 if CONFIG not in names and PALETTE_CONFIG in names:
                     palette = FilamentPalette.decode(project.read(PALETTE_CONFIG))
-                    if slots is not None and set(slots) != set(palette.slots):
-                        raise ValueError("Choose the four slots stored in this model or import a printer project.")
+                    if slots is not None:
+                        by_slot = {filament.slot: filament for filament in palette.filaments}
+                        if len(set(slots)) != len(slots) or not set(slots) <= by_slot.keys():
+                            raise ValueError("Choose distinct slots from this model or import a printer project.")
+                        if set(slots) != by_slot.keys():
+                            return FilamentPalette.custom(by_slot[slot] for slot in slots), palette.filaments
                     return palette, palette.filaments
         except BadZipFile as error:
             raise ValueError("Choose a valid 3MF file with filament settings.") from error
-    settings, _, _ = load_profile(path, slots or DEFAULT_SLOTS)
+    settings, _, _ = load_profile(path, slots)
     types = settings.get("filament_type", [])
     available = []
     for index, color in enumerate(settings["filament_colour"]):
@@ -116,9 +120,11 @@ def profile_palette(path, slots=None, *, reference=False, allow_portable=False):
             if max(palette.slots) > len(available):
                 raise ValueError("The saved color map refers to a missing slicer slot.")
             return palette, tuple(available)
-    if reference and tuple(slots or DEFAULT_SLOTS) == DEFAULT_SLOTS:
+    default_slots = DEFAULT_SLOTS if len(available) >= len(DEFAULT_SLOTS) else tuple(range(1, len(available) + 1))
+    selected_slots = tuple(slots) if slots is not None else default_slots
+    if reference and selected_slots == DEFAULT_SLOTS:
         return DEFAULT_PALETTE, tuple(available)
-    return FilamentPalette.custom(available[slot - 1] for slot in (slots or DEFAULT_SLOTS)), tuple(available)
+    return FilamentPalette.custom(available[slot - 1] for slot in selected_slots), tuple(available)
 
 
 def core(name):
@@ -129,12 +135,12 @@ def production(name):
     return f"{{{PRODUCTION}}}{name}"
 
 
-def add_mesh(resources, number, name, vertices, triangles, *, material=None):
+def add_mesh(resources, number, name, vertices, triangles, *, material=None, material_id=None):
     attributes = {"id": str(number), "type": "model", "name": name}
     if material is None:
         attributes[production("UUID")] = str(uuid4())
     else:
-        attributes.update(pid="10", pindex=str(material))
+        attributes.update(pid=str(material_id), pindex=str(material))
     obj = ET.SubElement(
         resources, core("object"), attributes,
     )
@@ -162,7 +168,7 @@ def artwork_meshes(layers, top_regions, names):
 
     for material, polygons in top_regions or ():
         vertices, triangles = make_face_mesh(polygons)
-        yield material + 5, material, f"{names[material]} artwork face", vertices, triangles
+        yield material + len(names) + 1, material, f"{names[material]} artwork face", vertices, triangles
 
 
 def write_package(destination, model, image, *, xml_parts=(), data_parts=()):
@@ -200,7 +206,8 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
     ET.SubElement(model, core("metadata"), name="BambuStudio:3mfVersion").text = "1"
     ET.SubElement(model, core("metadata"), name="Title").text = title
     resources = ET.SubElement(model, core("resources"))
-    assembly_id = "9" if top_regions else "5"
+    names = (palette or DEFAULT_PALETTE).names
+    assembly_id = str(len(names) * (2 if top_regions else 1) + 1)
     assembly = ET.SubElement(
         resources, core("object"), {"id": assembly_id, "type": "model", production("UUID"): str(uuid4())},
     )
@@ -217,7 +224,6 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
     settings = ET.Element("config")
     obj = ET.SubElement(settings, "object", id=assembly_id)
     ET.SubElement(obj, "metadata", key="name", value=title)
-    names = (palette or DEFAULT_PALETTE).names
     for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names):
         add_mesh(meshes, number, name, vertices, triangles)
         ET.SubElement(
@@ -259,20 +265,22 @@ def build_portable_project(destination, title, layers, image, palette, top_regio
         f"Planned filament changes: {estimated_changes}. Check the actual count in your slicer."
     )
     resources = ET.SubElement(model, core("resources"))
-    materials = ET.SubElement(resources, core("basematerials"), id="10")
+    assembly_id = str(2 * len(palette.filaments) + 1)
+    material_id = str(int(assembly_id) + 1)
+    materials = ET.SubElement(resources, core("basematerials"), id=material_id)
     for filament in palette.filaments:
         ET.SubElement(materials, core("base"), name=filament.name, displaycolor=filament.color + "FF")
     parts = []
     for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, palette.names):
-        add_mesh(resources, number, name, vertices, triangles, material=material)
+        add_mesh(resources, number, name, vertices, triangles, material=material, material_id=material_id)
         parts.append(number)
 
-    assembly = ET.SubElement(resources, core("object"), id="9", type="model", name=title)
+    assembly = ET.SubElement(resources, core("object"), id=assembly_id, type="model", name=title)
     components = ET.SubElement(assembly, core("components"))
     for number in parts:
         ET.SubElement(components, core("component"), objectid=str(number))
     build = ET.SubElement(model, core("build"))
-    ET.SubElement(build, core("item"), objectid="9")
+    ET.SubElement(build, core("item"), objectid=assembly_id)
     write_package(destination, model, image, data_parts=((PALETTE_CONFIG, palette.encode()),))
 
 

@@ -51,7 +51,7 @@ def build_test_coupon(planner, plan, bounds, protected, protected_image, protect
     baseline, baseline_image = planner.render(plan, protect=False)
     canvas = np.full_like(baseline, 255)
     preview = Image.new("RGB", (GRID_SIDE * 3, GRID_SIDE * 3), "#333333")
-    regions = [[] for _ in range(4)]
+    regions = [[] for _ in planner.palette.filaments]
 
     baseline_regions = [(material, get_parts(grid_polygons(baseline[:, :, -1], material, WIDTH_MM)))
                         for material in np.unique(baseline[top:bottom, left:right, -1])]

@@ -1,4 +1,4 @@
-"""Generate the ordered layer recipes for a selected set of four filaments."""
+"""Generate the ordered layer recipes for the selected filaments."""
 
 from dataclasses import asdict, dataclass
 from functools import cache
@@ -15,10 +15,20 @@ from print_dimensions import FIRST_LAYER_MM, LAYER_MM
 
 
 DEFAULT_SLOTS = (1, 4, 3, 2)
+MAX_FILAMENTS = 9
 DEFAULT_SHOW_THROUGH = 18.0
 HEX_COLOR = re.compile(r"#[0-9a-f]{6}", re.IGNORECASE)
-RECIPES = np.array([(base, bottom, middle, top) for base, top, middle, bottom
-                    in product((0, 3), range(4), range(4), range(4))], dtype=np.uint8)
+
+
+@cache
+def layer_recipes(count):
+    backings = (0, count - 1) if count > 1 else (0,)
+    colors = range(count)
+    return np.array([(base, bottom, middle, top) for base, top, middle, bottom
+                     in product(backings, colors, colors, colors)], dtype=np.uint8)
+
+
+RECIPES = layer_recipes(len(DEFAULT_SLOTS))
 
 
 @dataclass(frozen=True)
@@ -49,9 +59,11 @@ class FilamentPalette:
     calibrated: bool = False
 
     def __post_init__(self):
-        if len(self.filaments) != 4 or len(set(self.slots)) != 4:
-            raise ValueError("Select four distinct slicer slots.")
+        if not 1 <= len(self.filaments) <= MAX_FILAMENTS or len(set(self.slots)) != len(self.slots):
+            raise ValueError(f"Select 1 to {MAX_FILAMENTS} distinct slicer slots.")
         if self.calibrated:
+            if len(self.filaments) != len(DEFAULT_SLOTS):
+                raise ValueError("The measured map belongs to the original filament set.")
             for filament, reference in zip(self.filaments, CALIBRATED_FILAMENTS, strict=True):
                 if (filament.color.upper(), filament.show_through) != (reference.color, reference.show_through):
                     raise ValueError("The measured map belongs to the original filament set.")
@@ -59,11 +71,11 @@ class FilamentPalette:
     @classmethod
     def custom(cls, filaments):
         filaments = tuple(filaments)
-        if len(filaments) != 4:
-            raise ValueError("Select four distinct slicer slots.")
+        if not 1 <= len(filaments) <= MAX_FILAMENTS:
+            raise ValueError(f"Select 1 to {MAX_FILAMENTS} filaments.")
         lightness = srgb_to_lab(rgb_colors(f.color for f in filaments))[:, 0]
         order = np.argsort(-lightness, kind="stable")
-        # Recipes expect the lightest and darkest backing in positions 0 and 3.
+        # Place the lightest and darkest filaments at the ends for backing.
         return cls(tuple(filaments[index] for index in order))
 
     @property
@@ -89,7 +101,7 @@ class FilamentPalette:
                 return cls(filaments, calibrated=True)
             return cls.custom(filaments)
         except (KeyError, TypeError, ValueError) as error:
-            raise ValueError("The project contains an invalid four-filament map.") from error
+            raise ValueError("The project contains an invalid filament map.") from error
 
 
 CALIBRATED_FILAMENTS = (
@@ -112,11 +124,12 @@ def generate_map(palette):
     face_thickness = FIRST_LAYER_MM / LAYER_MM
     if palette.calibrated:
         return calibrated_face_map(face_thickness)
+    recipes = layer_recipes(len(palette.filaments))
     solid = srgb_to_linear(rgb_colors(p.color for p in palette.filaments))
     show_through = np.array([p.show_through / 100 for p in palette.filaments])[:, None]
-    result = solid[RECIPES[:, 0]]
+    result = solid[recipes[:, 0]]
     for layer in range(1, 4):
-        material = RECIPES[:, layer]
+        material = recipes[:, layer]
         weight = show_through[material] ** (face_thickness if layer == 3 else 1.0)
         result = solid[material] * (1 - weight) + result * weight
     return linear_to_srgb(result)
