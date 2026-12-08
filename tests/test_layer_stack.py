@@ -8,8 +8,8 @@ import numpy as np
 from PIL import Image
 from shapely import box
 
-from filament_palette import DEFAULT_PALETTE, FilamentPalette
-from layer_stack import DEFAULT_STACK, LayerRule, LayerStack
+from filament_palette import DEFAULT_PALETTE, Filament, FilamentPalette
+from layer_stack import DEFAULT_STACK, UNLIMITED_COLORS, LayerRule, LayerStack
 from layer_viewer import layer_view
 from planner import BudgetPlanner, GRID_SIDE
 from slicer_project import CORE, MODEL_PATH, PreparedArtwork, export_standalone, prepare_artwork
@@ -87,3 +87,16 @@ class LayerStackTests(unittest.TestCase):
         self.assertEqual(image.getpixel((440, 240)), (239, 240, 241))
         self.assertEqual(image.getpixel((40, 240)), (55, 7, 122))
         np.testing.assert_array_equal(coverage, [0.25, 0.75, 0, 0])
+    def test_unlimited_layer_can_use_all_nine_filaments_under_swap_limit(self):
+        colors = ("#FFFFFF", "#FFFF00", "#00FFFF", "#00FF00", "#FF00FF", "#FF0000", "#0000FF", "#777777", "#000000")
+        palette = FilamentPalette.custom(Filament(slot, str(slot), color)
+                                          for slot, color in enumerate(colors, 1))
+        blocks = np.array([tuple(bytes.fromhex(color[1:])) for color in colors], dtype=np.uint8).reshape(3, 3, 3)
+        Image.fromarray(np.repeat(np.repeat(blocks, 40, axis=0), 40, axis=1)).save(self.path)
+        stack = LayerStack(1, 1, overrides=((1, LayerRule(palette.slots, UNLIMITED_COLORS)),))
+        planner = BudgetPlanner(self.path, palette, stack)
+        plan = planner.choose(8)
+        self.assertEqual(plan.changes, 8)
+        rendered, _ = planner.render(plan)
+        self.assertEqual(set(np.unique(rendered)), set(range(9)))
+        self.assertLessEqual(planner.choose(4).menus[0].bit_count(), 5)

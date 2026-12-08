@@ -3,7 +3,7 @@
 import tkinter as tk
 from tkinter import ttk
 
-from layer_stack import MAX_ARTWORK_LAYERS, MAX_LAYERS, LayerRule, LayerStack
+from layer_stack import DEFAULT_ARTWORK_COLORS, MAX_ARTWORK_LAYERS, MAX_LAYERS, UNLIMITED_COLORS, LayerRule, LayerStack
 from print_dimensions import layer_heights
 
 
@@ -74,7 +74,8 @@ def edit_layers(parent, initial, palette, apply):
             row=index // 3, column=index % 3, padx=(0, 8), sticky="w")
     maximum_label = ttk.Label(editor, text="Max colors")
     maximum_label.grid(row=0, column=1, padx=(0, 4), sticky="w")
-    maximum_control = ttk.Spinbox(editor, from_=1, to=4, width=4, textvariable=maximum)
+    maximum_control = ttk.Combobox(editor, values=(*range(1, len(slots) + 1), "Unlimited"),
+                                   width=11, textvariable=maximum, state="readonly")
     maximum_control.grid(row=0, column=2, sticky="w")
     lock_control = ttk.Combobox(editor, values=tuple(slot_by_label), textvariable=lock, state="readonly", width=24)
     lock_control.grid(row=0, column=1, columnspan=2, sticky="w")
@@ -85,7 +86,12 @@ def edit_layers(parent, initial, palette, apply):
     ttk.Button(buttons, text="Cancel", command=window.destroy).pack(side="left", padx=(0, 6))
 
     def default_limit(number):
-        return 4 if number <= int(artwork.get()) else 2
+        return DEFAULT_ARTWORK_COLORS if number <= int(artwork.get()) else 2
+
+    def limit_label(rule, number):
+        if rule.maximum == UNLIMITED_COLORS:
+            return "Unlimited"
+        return rule.maximum if rule.maximum is not None else default_limit(number)
 
     def update_editor():
         for widget in (maximum_label, maximum_control, slot_controls, lock_control):
@@ -106,9 +112,9 @@ def edit_layers(parent, initial, palette, apply):
             if not selected:
                 raise ValueError(f"Select at least one allowed filament for layer {current}.")
             try:
-                limit = int(maximum.get())
+                limit = UNLIMITED_COLORS if maximum.get() == "Unlimited" else int(maximum.get())
             except ValueError as error:
-                raise ValueError(f"Choose 1 to 4 colors for layer {current}.") from error
+                raise ValueError(f"Choose a color limit or Unlimited for layer {current}.") from error
             rules[current] = LayerRule(selected, limit)
         else:
             rules.pop(current, None)
@@ -119,9 +125,9 @@ def edit_layers(parent, initial, palette, apply):
         editor.configure(text=f"Layer {number}")
         rule = rules.get(number, LayerRule())
         locked = len(rule.slots) == 1 and rule.maximum == 1
-        mode.set("Lock one filament" if locked else "Allowed colors" if rule.slots or rule.maximum else "Auto")
+        mode.set("Lock one filament" if locked else "Allowed colors" if rule.slots or rule.maximum is not None else "Auto")
         lock.set(slot_labels[(rule.slots or (slots[0].slot,))[0]])
-        maximum.set(str(rule.maximum or default_limit(number)))
+        maximum.set(str(limit_label(rule, number)))
         for slot, enabled in allowed.items():
             enabled.set(not rule.slots or slot in rule.slots)
         update_editor()
@@ -131,7 +137,7 @@ def edit_layers(parent, initial, palette, apply):
         label = ", ".join(map(str, rule.slots)) if rule.slots else "Auto"
         if len(rule.slots) == 1 and rule.maximum == 1:
             label += " (locked)"
-        return number, "Artwork" if number <= int(artwork.get()) else "Backing", rule.maximum or default_limit(number), label
+        return number, "Artwork" if number <= int(artwork.get()) else "Backing", limit_label(rule, number), label
 
     def select_row(_event=None):
         selected = tree.selection()

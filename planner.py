@@ -244,7 +244,7 @@ class BudgetPlanner:
         if custom is not None:
             self.stack_plans = {}
             self.stack_recipes = {}
-            self.max_estimate = self.stack.total * 4 - 1
+            self.max_estimate = sum(maximum for _, maximum in custom.options) - 1
             return
         self.recipes = layer_recipes(count)
         self.swatches = generate_map(palette)

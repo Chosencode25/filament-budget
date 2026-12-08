@@ -7,13 +7,14 @@ from itertools import combinations
 import numpy as np
 
 from color_math import delta_e_2000, distance_matrix, linear_to_srgb, srgb_to_lab, srgb_to_linear
-from filament_palette import CALIBRATED_FILAMENTS, calibrated_optics, rgb_colors
+from filament_palette import CALIBRATED_FILAMENTS, MAX_FILAMENTS, calibrated_optics, rgb_colors
 from print_dimensions import ART_LAYER_COUNT, BACKING_LAYER_COUNT, FIRST_LAYER_MM, LAYER_MM, layer_heights
 
 
 MAX_LAYERS = 64
 MAX_ARTWORK_LAYERS = 16
-MAX_LAYER_COLORS = 4
+DEFAULT_ARTWORK_COLORS = 4
+UNLIMITED_COLORS = 0
 DETAIL_LIGHTNESS_GAP = 20
 
 
@@ -23,8 +24,8 @@ class LayerRule:
     maximum: int | None = None
 
     def __post_init__(self):
-        if self.maximum is not None and not 1 <= self.maximum <= MAX_LAYER_COLORS:
-            raise ValueError("Choose 1 to 4 colors for each layer.")
+        if self.maximum is not None and not UNLIMITED_COLORS <= self.maximum <= MAX_FILAMENTS:
+            raise ValueError(f"Choose 1 to {MAX_FILAMENTS} colors or Unlimited for each layer.")
         if len(set(self.slots)) != len(self.slots) or any(slot < 1 for slot in self.slots):
             raise ValueError("Choose distinct positive filament slots.")
 
@@ -68,8 +69,12 @@ class LayerStack:
                     slots = ", ".join(map(str, sorted(missing)))
                     raise ValueError(f"Layer {number} uses unavailable filament slots ({slots}). Edit its layer rule.")
             allowed = tuple(index for index, slot in enumerate(palette.slots) if not rule.slots or slot in rule.slots)
-            maximum = rule.maximum or (MAX_LAYER_COLORS if number <= self.artwork else 2)
-            result.append((allowed, maximum))
+            maximum = rule.maximum
+            if maximum is None:
+                maximum = DEFAULT_ARTWORK_COLORS if number <= self.artwork else 2
+            elif maximum == UNLIMITED_COLORS:
+                maximum = len(allowed)
+            result.append((allowed, min(maximum, len(allowed))))
         return tuple(result)
 
 
