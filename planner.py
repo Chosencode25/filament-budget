@@ -9,7 +9,8 @@ from PIL import Image, ImageCms, ImageOps
 
 from color_math import distance_matrix, srgb_to_lab
 from filament_palette import DEFAULT_PALETTE, generate_map, layer_recipes
-from print_dimensions import BACKING_LAYER_COUNT
+from layer_stack import DEFAULT_STACK, StackPlanner
+from print_dimensions import BACKING_LAYER_COUNT, Z_LEVELS
 from regions import small_regions
 
 
@@ -198,7 +199,7 @@ def search_menus(bin_costs, histogram, color_count):
 
 
 class BudgetPlanner:
-    def __init__(self, path, palette=DEFAULT_PALETTE):
+    def __init__(self, path, palette=DEFAULT_PALETTE, stack=DEFAULT_STACK):
         self.path = path
         self.original = load_image(path)
         self.cover = None
@@ -212,6 +213,7 @@ class BudgetPlanner:
         self.details = self.cover
         self.detail_marks = ()
         self.previews = {}
+        self.stack = stack
         self.target_lab = srgb_to_lab(np.asarray(self.original).reshape(-1, 3))
         # Bright details get some extra weight, including light lettering and
         # lightning on the reference artwork.
@@ -226,14 +228,23 @@ class BudgetPlanner:
         self.set_palette(palette)
 
     def set_palette(self, palette):
+        custom = None
+        if self.stack != DEFAULT_STACK:
+            transitions, _ = menu_transitions(len(palette.filaments))
+            custom = StackPlanner(self.stack, palette, self.bin_lab, self.histogram, transitions)
         self.palette = palette
         self.color_count = count = len(palette.filaments)
+        self.custom = custom
+        self.previews.clear()
+        if custom is not None:
+            self.stack_plans = {}
+            self.stack_recipes = {}
+            self.max_estimate = self.stack.total * 4 - 1
+            return
         self.recipes = layer_recipes(count)
         self.swatches = generate_map(palette)
         self.palette_lab = srgb_to_lab(self.swatches)
         self.bin_costs = distance_matrix(self.bin_lab, self.palette_lab)
-        self.previews.clear()
-
         if count <= ART_LAYER_COLOR_LIMIT:
             self.menus, self.changes = exact_menus(count)
             subset_costs = self.bin_costs.reshape(len(self.bin_lab), -1, count, count, count)
@@ -253,7 +264,22 @@ class BudgetPlanner:
         self.max_estimate = int(self.changes.max())
         self.update_budget_plans()
 
+    def set_stack(self, stack):
+        stack.layer_options(self.palette)
+        self.stack = stack
+        self.set_palette(self.palette)
+
+    @property
+    def minimum_changes(self):
+        return self.custom.minimum_changes if self.custom is not None else 0
+
+    @property
+    def mesh_heights(self):
+        return self.stack.heights if self.custom is not None else Z_LEVELS
+
     def backing_name(self, plan):
+        if self.custom is not None:
+            return "Custom stack"
         light, dark = self.palette.names[0], self.palette.names[-1]
         return (light, dark, f"{light} and {dark}")[plan.backing]
 
@@ -266,7 +292,11 @@ class BudgetPlanner:
         self.details = details_from_marks(WIDTH_MM, image, marks, self.cover)
         self.detail_marks = tuple(marks)
         self.previews.clear()
-        self.update_budget_plans()
+        if self.custom is not None:
+            self.stack_plans.clear()
+            self.stack_recipes.clear()
+        else:
+            self.update_budget_plans()
 
     def update_budget_plans(self):
         self.budget_plans = []
@@ -287,7 +317,14 @@ class BudgetPlanner:
     def choose(self, budget):
         if budget < 0:
             raise ValueError("The maximum filament changes must be zero or greater.")
-        return self.budget_plans[min(budget, self.max_estimate)]
+        budget = min(budget, self.max_estimate)
+        if self.custom is None:
+            return self.budget_plans[budget]
+        if budget not in self.stack_plans:
+            plan, recipes = self.custom.choose(budget, protect=self.details is not None)
+            self.stack_plans[budget] = plan
+            self.stack_recipes[plan] = recipes
+        return self.stack_plans[budget]
 
     def allowed(self, plan):
         base, bottom, middle, top = self.recipes.astype(np.uint16).T
@@ -299,6 +336,11 @@ class BudgetPlanner:
     def preview(self, plan):
         if plan in self.previews:
             return self.previews[plan]
+        if self.custom is not None:
+            layers = self.stack_recipes[plan][self.index, ::-1]
+            image = self.custom_preview(plan, layers, protect=True)
+            self.previews[plan] = image
+            return image
         allowed = self.allowed(plan)
         chosen = allowed[self.bin_costs[:, allowed].argmin(axis=1)]
         layers = self.recipes[chosen[self.index]]
@@ -312,6 +354,15 @@ class BudgetPlanner:
         return image
 
     def render(self, plan, *, protect=True):
+        if self.custom is not None:
+            recipes = np.unique(self.stack_recipes[plan][self.custom.present], axis=0)
+            colors = srgb_to_lab(self.custom.composite(recipes))
+            costs = distance_matrix(self.target_lab, colors)
+            labels = smooth_assignments(costs * self.weights[:, None], self.target_lab, recipes, bed_first=True)
+            layers = recipes[labels].reshape(GRID_SIDE, GRID_SIDE, self.stack.total)[:, :, ::-1].copy()
+            if protect and self.has_protected_top(plan):
+                self.clean_detail_top(layers)
+            return layers, self.custom_preview(plan, layers, protect=protect)
         allowed = self.allowed(plan)
         subset = self.recipes[allowed]
         costs = distance_matrix(self.target_lab, self.palette_lab[allowed])
@@ -328,14 +379,24 @@ class BudgetPlanner:
         return layers, image
 
     def has_protected_top(self, plan):
+        if self.custom is not None:
+            return self.details is not None and plan.highlight is not None
         return self.details is not None and (plan.top & 1) != 0 and plan.top != 1
 
     def clean_detail_top(self, layers):
         from cover_strokes import merge_islands
 
-        layers[:, :, -1] = merge_islands(layers[:, :, -1], preserve_wordmark=self.cover is not None)
+        layers[:, :, -1] = merge_islands(layers[:, :, -1], preserve_wordmark=self.custom is None and self.cover is not None)
 
     def detail_alternate(self, plan, top):
+        if self.custom is not None:
+            labels = self.stack_recipes[plan][self.custom.present]
+            offered = [material for material in range(self.color_count)
+                       if plan.menus[0] & (1 << material) and material != plan.highlight]
+            choices = np.zeros(len(self.histogram), dtype=np.uint8)
+            errors = self.custom.color_errors(labels, 0)
+            choices[self.custom.present] = np.asarray(offered)[errors[offered].argmin(axis=0)]
+            return np.where(top == plan.highlight, choices[self.index], top)
         allowed = self.allowed(plan)
         allowed = allowed[self.recipes[allowed, -1] != 0]
         alternate = self.recipes[allowed[self.bin_costs[:, allowed].argmin(axis=1)], -1][self.index]
@@ -348,6 +409,19 @@ class BudgetPlanner:
         colors = self.swatches.reshape(2, count, count, count, 3)
         dark = plan.top.bit_length() - 1
         return Image.fromarray(self.details.preview(layers, top, alternate, dark, colors))
+
+    def custom_preview(self, plan, layers, *, protect):
+        if protect and self.has_protected_top(plan):
+            details = self.details
+            samples = (np.arange(details.preview_size) * GRID_SIDE // details.preview_size)
+            at = np.ix_(samples, samples)
+            top = layers[:, :, -1]
+            alternate = self.detail_alternate(plan, top)
+            layers = layers[at].copy()
+            layers[:, :, -1] = np.where(details.margin_pixels, alternate[at], top[at])
+            layers[details.title_pixels, -1] = plan.shadow
+            layers[details.core_pixels, -1] = plan.highlight
+        return Image.fromarray(self.custom.composite(layers[:, :, ::-1]))
 
     def top_geometry(self, plan, layers, *, follow_edges=False):
         protected = self.has_protected_top(plan)
@@ -367,14 +441,15 @@ class BudgetPlanner:
             if source is not None and fit_source_image(source).tobytes() == self.original.tobytes():
                 outlines = follow_source_edges(top, source, WIDTH_MM, margin)
         if protected:
-            dark = plan.top.bit_length() - 1
+            dark = plan.top.bit_length() - 1 if self.custom is None else plan.shadow
+            highlight = 0 if self.custom is None else plan.highlight
             alternate = self.detail_alternate(plan, top)
             if outlines is not None:
                 try:
-                    return self.details.geometry(top, alternate, dark, outlines=outlines)
+                    return self.details.geometry(top, alternate, dark, outlines=outlines, highlight=highlight)
                 except ValueError:
                     pass
-            return self.details.geometry(top, alternate, dark)
+            return self.details.geometry(top, alternate, dark, highlight=highlight)
         if outlines is not None:
             from print_edges import polygon_parts
 
@@ -387,13 +462,22 @@ class BudgetPlanner:
         labels, samples = surface_labels(layers[:, :, -1], regions, WIDTH_MM)
         recipes = layers[np.ix_(samples, samples)].copy()
         recipes[:, :, -1] = labels
+        if self.custom is not None:
+            return Image.fromarray(self.custom.composite(recipes[:, :, ::-1]))
         return Image.fromarray(self.swatches[recipe_numbers(recipes, self.color_count)])
 
 
-def smooth_assignments(distances, target_lab, recipes):
+def smooth_assignments(distances, target_lab, recipes, *, bed_first=False):
     labels = distances.argmin(axis=1)
-    transition_weights = np.array([3.5, 1.15, 0.95, 0.85], dtype=np.float32)
-    transition = (recipes[:, None] != recipes[None, :]) @ transition_weights
+    if bed_first:
+        transition_weights = np.full(recipes.shape[1], 2.1 / max(1, recipes.shape[1] - 1), dtype=np.float32)
+        transition_weights[0] = 0.85
+        transition = np.zeros((len(recipes), len(recipes)), dtype=np.float32)
+        for labels_at_layer, weight in zip(recipes.T, transition_weights, strict=True):
+            transition += (labels_at_layer[:, None] != labels_at_layer) * weight
+    else:
+        transition_weights = np.array([3.5, 1.15, 0.95, 0.85], dtype=np.float32)
+        transition = (recipes[:, None] != recipes[None, :]) @ transition_weights
     ys, xs = np.indices((GRID_SIDE, GRID_SIDE)).reshape(2, -1)
     sides = []
     for dy, dx in [(-1, 0), (1, 0), (0, -1), (0, 1)]:

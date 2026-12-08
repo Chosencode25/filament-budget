@@ -136,13 +136,19 @@ def generate_map(palette):
 
 
 @cache
-def calibrated_face_map(face_thickness):
-    if face_thickness == 1:
-        return calibrated_map()
+def calibrated_optics():
     optics = json.loads(Path(__file__).with_name("calibrated-optics.json").read_text())
     returned = np.asarray(optics["return_linear_rgb"])
     reflected = np.asarray(optics["reflection_linear_rgb"])
     opaque = np.divide(reflected, 1 - returned, out=np.zeros_like(reflected), where=returned < 1)
+    return opaque, returned
+
+
+@cache
+def calibrated_face_map(face_thickness):
+    if face_thickness == 1:
+        return calibrated_map()
+    opaque, returned = calibrated_optics()
     face = RECIPES[:, -1]
     # The original map already includes one 0.08 mm pass. Apply the fitted
     # optical model to the remaining thickness in front of that stack.

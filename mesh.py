@@ -31,7 +31,7 @@ def boundary_faces(occupied):
     return faces, cells
 
 
-def make_mesh(occupied):
+def make_mesh(occupied, z_levels=Z_LEVELS):
     faces, cells = boundary_faces(occupied)
     edge_uses = defaultdict(list)
     for face_index, corners in enumerate(faces):
@@ -76,7 +76,7 @@ def make_mesh(occupied):
 
     def world(point):
         x, y, z = point
-        return x * mm_per_cell, y * mm_per_cell, Z_LEVELS[z]
+        return x * mm_per_cell, y * mm_per_cell, z_levels[z]
 
     indices, vertices, triangles = {}, [], []
     for face_index, corners in enumerate(faces):
@@ -111,8 +111,8 @@ def make_mesh(occupied):
     return vertices, triangles
 
 
-def verify_mesh(vertices, triangles, occupied):
-    expected = (WIDTH_MM / GRID_SIDE)**2 * np.sum(occupied.sum(axis=(0, 1)) * np.diff(Z_LEVELS))
+def verify_mesh(vertices, triangles, occupied, z_levels=Z_LEVELS):
+    expected = (WIDTH_MM / GRID_SIDE)**2 * np.sum(occupied.sum(axis=(0, 1)) * np.diff(z_levels))
     return verify_volume(vertices, triangles, expected)
 
 
@@ -128,11 +128,11 @@ def verify_volume(vertices, triangles, expected):
     return measured
 
 
-def make_face_mesh(polygons):
+def make_face_mesh(polygons, z_levels=Z_LEVELS):
     from shapely import constrained_delaunay_triangles, get_parts, orient_polygons
     from shapely.affinity import scale
 
-    low, high = Z_LEVELS[:2]
+    low, high = z_levels[:2]
     vertices, triangles = [], []
     for area in polygons:
         # Mirror X for the bed-facing artwork. The image coordinate system

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from shapely import Polygon, box, contains_xy, get_parts, set_precision, union_all
+from shapely import Polygon, box, contains_xy, get_parts, point_on_surface, polygonize, set_precision, union_all
 from shapely.affinity import scale
 from shapely.geometry import LineString, shape
 
@@ -81,17 +81,21 @@ class ProtectedDetails:
         self.margin_pixels = contains_xy(self.margin, coords[None, :], coords[:, None])
         self.title_pixels = contains_xy(self.title_margin, coords[None, :], coords[:, None])
 
-    def geometry(self, top, alternate, dark, *, outlines=None):
+    def geometry(self, top, alternate, dark, *, outlines=None, highlight=0):
         """Partition the full top plane into disjoint printable filament regions."""
-        materials = sorted(set(top.flat) | set(alternate.flat) | {0, dark})
+        materials = sorted(set(top.flat) | set(alternate.flat) | {highlight, dark})
+        original_regions = outlines
+        if original_regions is None:
+            original_regions = {material: grid_polygons(top, material, self.width) for material in np.unique(top)}
+        alternate_regions = {material: grid_polygons(alternate, material, self.width) for material in np.unique(alternate)}
         result = []
         for material in materials:
-            original = grid_polygons(top, material, self.width) if outlines is None else outlines.get(material, Polygon())
+            original = original_regions.get(material, Polygon())
             outside = original.difference(self.margin, grid_size=PRECISION_MM)
-            if material == 0:
+            if material == highlight:
                 inside = self.core
             else:
-                inside = grid_polygons(alternate, material, self.width).intersection(self.bolt_margin, grid_size=PRECISION_MM)
+                inside = alternate_regions.get(material, Polygon()).intersection(self.bolt_margin, grid_size=PRECISION_MM)
                 if material == dark:
                     inside = inside.union(self.title_margin, grid_size=PRECISION_MM)
                 inside = inside.difference(self.core, grid_size=PRECISION_MM)
@@ -99,12 +103,39 @@ class ProtectedDetails:
             polygons = [part for part in get_parts(area) if part.geom_type == "Polygon" and not part.is_empty]
             if polygons:
                 result.append((int(material), polygons))
-        parts = [part for _, polygons in result for part in polygons]
-        combined = union_all(parts, grid_size=PRECISION_MM)
-        if (abs(sum(part.area for part in parts) - self.canvas.area) > 0.001
-                or self.canvas.symmetric_difference(combined, grid_size=PRECISION_MM).area > 0.001):
+        if self.covers_canvas(result):
+            return result
+
+        # Node all input boundaries together when separate snap-rounded overlays disagree.
+        boundaries = [self.canvas.boundary, self.margin.boundary, self.core.boundary, self.title_margin.boundary]
+        boundaries.extend(area.boundary for area in (*original_regions.values(), *alternate_regions.values()))
+        lines = get_parts(union_all(boundaries, grid_size=PRECISION_MM))
+        faces = get_parts(polygonize(lines))
+        points = point_on_surface(faces)
+        x = np.array([point.x for point in points])
+        y = np.array([point.y for point in points])
+        indices = (np.minimum((y * top.shape[0] / self.width).astype(np.intp), top.shape[0] - 1),
+                   np.minimum((x * top.shape[1] / self.width).astype(np.intp), top.shape[1] - 1))
+        labels = top[indices].copy()
+        if outlines is not None:
+            for material, area in original_regions.items():
+                labels[contains_xy(area, x, y)] = material
+        margin = contains_xy(self.margin, x, y)
+        labels[margin] = alternate[indices][margin]
+        labels[contains_xy(self.title_margin, x, y)] = dark
+        labels[contains_xy(self.core, x, y)] = highlight
+        result = [(int(material), list(get_parts(union_all(faces[labels == material], grid_size=PRECISION_MM))))
+                  for material in np.unique(labels)]
+        if not self.covers_canvas(result):
             raise ValueError("The protected top layer did not cover the full print area.")
         return result
+
+    def covers_canvas(self, regions):
+        parts = [part for _, polygons in regions for part in polygons]
+        if abs(sum(part.area for part in parts) - self.canvas.area) > 0.001:
+            return False
+        combined = union_all(parts, grid_size=PRECISION_MM)
+        return self.canvas.symmetric_difference(combined, grid_size=PRECISION_MM).area <= 0.001
 
     def preview(self, layers, top, alternate, dark, colors):
         samples = (np.arange(self.preview_size) * layers.shape[0] // self.preview_size)

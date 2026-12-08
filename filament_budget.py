@@ -11,9 +11,10 @@ from threading import Thread
 from PIL import Image, ImageCms
 
 from filament_palette import DEFAULT_PALETTE, MAX_FILAMENTS, FilamentPalette
+from layer_stack import DEFAULT_STACK
 from planner import BudgetPlanner, load_image
 from print_coupon import ALBUM_TEST_CROP, validate_test_crop
-from slicer_project import default_slicer, export_standalone, export_verified, profile_palette
+from slicer_project import default_slicer, export_standalone, export_verified, prepare_artwork, profile_palette
 
 
 DEFAULT_PROFILE = Path(__file__).resolve().with_name("kobra-s1-profile.3mf")
@@ -63,7 +64,6 @@ def run_window(args, *, standalone=False):
     from PIL import ImageTk
 
     count_label = "estimated" if standalone else "verified"
-    layer_label = "planned layers" if standalone else "layers"
     export_label = "Export 3MF…" if standalone else "Verify and export 3MF…"
 
     class BudgetWindow:
@@ -72,6 +72,12 @@ def run_window(args, *, standalone=False):
             self.source = None
             self.planner = None
             self.active = False
+            self.stack = DEFAULT_STACK
+            self.settled_plan = None
+            self.prepared = None
+            self.viewer = None
+            self.refresh_id = None
+            self.last_budget = args.max_swaps
             self.profile = args.profile
             self.slicer = getattr(args, "slicer", None)
             self.messages = Queue()
@@ -106,6 +112,8 @@ def run_window(args, *, standalone=False):
             self.profile_button.grid(row=0, column=2, sticky="e")
             self.filaments_button = ttk.Button(toolbar, text="Filaments & color map…", command=self.edit_filaments)
             self.filaments_button.grid(row=0, column=3, sticky="e", padx=(7, 0))
+            self.layer_button = ttk.Button(toolbar, text="Layer settings…", command=self.edit_layer_settings)
+            self.layer_button.grid(row=0, column=4, sticky="e", padx=(7, 0))
 
             controls = ttk.Frame(panel)
             controls.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 7))
@@ -123,8 +131,12 @@ def run_window(args, *, standalone=False):
             self.entry.grid(row=0, column=2, sticky="e")
             self.budget_text.trace_add("write", self.budget_changed)
 
-            for column, label in enumerate(("Source image", "Predicted artwork face")):
-                ttk.Label(panel, text=label).grid(row=2, column=column, sticky="w", pady=(0, 4))
+            ttk.Label(panel, text="Source image").grid(row=2, column=0, sticky="w", pady=(0, 4))
+            preview_header = ttk.Frame(panel)
+            preview_header.grid(row=2, column=1, sticky="ew", pady=(0, 4))
+            ttk.Label(preview_header, text="Predicted artwork face").pack(side="left")
+            self.view_button = ttk.Button(preview_header, text="View layers…", command=self.view_layers, state="disabled")
+            self.view_button.pack(side="right")
             self.original = ttk.Label(panel, anchor="center")
             self.original.grid(row=3, column=0, sticky="nsew", padx=(0, 7))
             self.preview = ttk.Label(panel, anchor="center")
@@ -140,7 +152,8 @@ def run_window(args, *, standalone=False):
             self.test_button = ttk.Button(detail_tools, text="Export comparison test…", command=self.edit_test, state="disabled")
             self.test_button.pack(side="left", padx=8)
             self.follow_edges = tk.BooleanVar(value=not getattr(args, "grid_edges", False))
-            self.edges_button = ttk.Checkbutton(detail_tools, text="Follow original edges", variable=self.follow_edges)
+            self.edges_button = ttk.Checkbutton(detail_tools, text="Follow original edges", variable=self.follow_edges,
+                                               command=self.invalidate_artwork)
             self.edges_button.pack(side="right")
             footer = ttk.Frame(panel)
             footer.grid(row=6, column=0, columnspan=2, sticky="ew")
@@ -178,6 +191,7 @@ def run_window(args, *, standalone=False):
                 path = Path(chosen)
                 try:
                     palette, available = load_filaments(path, standalone=standalone)
+                    self.stack.layer_options(palette)
                 except APP_ERRORS as error:
                     messagebox.showerror("Could not open 3MF", str(error))
                     return
@@ -186,12 +200,14 @@ def run_window(args, *, standalone=False):
                 self.status.configure(text=self.profile_status())
 
         def apply_filaments(self, palette):
+            self.stack.layer_options(palette)
             if self.planner is not None:
                 self.planner.set_palette(palette)
             self.palette = palette
             saved = {filament.slot: filament for filament in self.available_filaments}
             saved.update({filament.slot: filament for filament in palette.filaments})
             self.available_filaments = tuple(saved.values())
+            self.invalidate_artwork()
             self.refresh()
 
         def edit_filaments(self):
@@ -200,13 +216,27 @@ def run_window(args, *, standalone=False):
             edit_palette(self.root, self.palette, self.available_filaments, self.apply_filaments,
                          allow_custom_slots=standalone)
 
+        def edit_layer_settings(self):
+            from layer_editor import edit_layers
+
+            def apply(stack):
+                stack.layer_options(self.palette)
+                if self.planner is not None:
+                    self.planner.set_stack(stack)
+                self.stack = stack
+                self.invalidate_artwork()
+                self.refresh()
+
+            edit_layers(self.root, self.stack, self.palette, apply)
+
         def load(self, path):
             try:
-                planner = BudgetPlanner(path, self.palette)
+                planner = BudgetPlanner(path, self.palette, self.stack)
             except APP_ERRORS as error:
                 messagebox.showerror("Could not open image", str(error))
                 return
             self.planner, self.source = planner, path
+            self.invalidate_artwork()
             self.detail_source = None
             self.file_name.configure(text=path.name)
             self.draw(self.original, planner.original)
@@ -234,33 +264,94 @@ def run_window(args, *, standalone=False):
                 if budget > float(self.slider.cget("to")):
                     self.slider.configure(to=budget)
                 self.slider_value.set(budget)
-            self.refresh()
+            if budget == self.last_budget:
+                return
+            self.last_budget = budget
+            self.invalidate_artwork()
+            self.settled_plan = None
+            if self.planner is not None and self.planner.custom is not None and budget is not None and budget >= self.planner.minimum_changes:
+                self.update_ready()
+                if self.refresh_id is not None:
+                    self.root.after_cancel(self.refresh_id)
+                self.refresh_id = self.root.after(140, self.refresh)
+            else:
+                self.refresh()
 
         def update_ready(self):
             budget = self.current_budget()
             has_image = self.planner is not None and not self.active
             has_profile = standalone or (self.profile.is_file() and not self.profile_error)
-            ready = has_image and budget is not None and has_profile
+            planned = has_image and budget is not None and self.settled_plan is not None
+            ready = planned and has_profile
             self.details_button.configure(state="normal" if has_image else "disabled")
+            self.view_button.configure(state="normal" if planned else "disabled")
             self.export_button.configure(state="normal" if ready else "disabled")
-            can_test = ready and self.planner.has_protected_top(self.planner.choose(budget))
+            can_test = ready and self.planner.has_protected_top(self.settled_plan)
             self.test_button.configure(state="normal" if can_test else "disabled")
 
         def protection_summary(self, plan):
             if self.planner.has_protected_top(plan):
                 return "  ·  Protected details" if self.planner.detail_marks else "  ·  Protected bolt and title"
-            return "  ·  Detail protection needs a filament change" if self.planner.details else ""
+            if self.planner.details:
+                return "  ·  Face needs two contrasting colors within the swap limit"
+            return ""
 
         def refresh(self):
+            if self.refresh_id is not None:
+                self.root.after_cancel(self.refresh_id)
+                self.refresh_id = None
             budget = self.current_budget()
+            self.settled_plan = None
             if self.planner is not None and budget is not None and not self.active:
-                plan = self.planner.choose(budget)
-                self.draw(self.preview, self.planner.preview(plan))
-                protected = self.protection_summary(plan)
-                self.summary.configure(
-                    text=f"{self.planner.backing_name(plan)} backing  ·  {plan.changes} estimated changes{protected}",
-                )
+                if self.planner.custom is not None:
+                    self.slider.configure(to=max(24, budget, self.planner.max_estimate))
+                if budget < self.planner.minimum_changes:
+                    self.preview.configure(image="")
+                    self.summary.configure(text=f"Layer settings require at least {self.planner.minimum_changes} filament changes.")
+                else:
+                    self.settled_plan = plan = self.planner.choose(budget)
+                    self.draw(self.preview, self.planner.preview(plan))
+                    self.show_plan(plan, plan.changes, "estimated")
             self.update_ready()
+
+        def show_plan(self, plan, changes, label):
+            backing = f"{self.planner.backing_name(plan)} backing  ·  " if self.planner.custom is None else ""
+            self.summary.configure(text=f"{backing}{changes} {label} changes  ·  {self.stack.total} layers"
+                                        f"{self.protection_summary(plan)}")
+
+        def invalidate_artwork(self):
+            self.prepared = None
+            if self.viewer is not None:
+                if self.viewer.window.winfo_exists():
+                    self.viewer.window.destroy()
+                self.viewer = None
+
+        def open_viewer(self):
+            from layer_viewer import LayerViewer
+
+            if self.viewer is not None and self.viewer.window.winfo_exists():
+                self.viewer.window.lift()
+            else:
+                self.viewer = LayerViewer(self.root, self.prepared, self.palette)
+
+        def view_layers(self):
+            if self.active or self.settled_plan is None:
+                return
+            if self.prepared is not None:
+                self.open_viewer()
+                return
+            self.active = True
+            self.set_controls("disabled")
+            self.status.configure(text="Preparing layer preview…")
+            planner, plan, edges = self.planner, self.settled_plan, self.follow_edges.get()
+
+            def worker():
+                try:
+                    self.messages.put(("layers", prepare_artwork(planner, plan, follow_edges=edges)))
+                except (AssertionError, RuntimeError, *APP_ERRORS) as error:
+                    self.messages.put(("preview_error", str(error) or "The layer geometry could not be prepared."))
+
+            Thread(target=worker, name="filament-budget-preview", daemon=True).start()
 
         def open_editor(self, handler, **options):
             from detail_editor import edit_selection
@@ -275,6 +366,7 @@ def run_window(args, *, standalone=False):
         def edit_details(self):
             def apply(marks):
                 self.planner.set_detail_marks(self.detail_source, marks)
+                self.invalidate_artwork()
                 self.refresh()
 
             self.open_editor(apply, marks=self.planner.detail_marks, allow_line=not standalone)
@@ -288,7 +380,7 @@ def run_window(args, *, standalone=False):
 
         def export(self, *, test_crop=None):
             budget = self.current_budget()
-            if budget is None or self.planner is None or self.active:
+            if budget is None or self.settled_plan is None or self.active:
                 return
             suffix = "comparison-test" if test_crop is not None else f"{budget}-swaps"
             selected = filedialog.asksaveasfilename(
@@ -309,16 +401,18 @@ def run_window(args, *, standalone=False):
             self.status.configure(text="Preparing the print…")
             planner, profile, slicer = self.planner, self.profile, self.slicer
             follow_edges = self.follow_edges.get()
+            prepared = self.prepared
 
             def worker():
                 try:
+                    saved = []
                     result = export_artwork(
                         planner, budget, path, profile, slicer,
                         standalone=standalone,
                         progress=lambda message: self.messages.put(("progress", message)),
-                        test_crop=test_crop, follow_edges=follow_edges,
+                        test_crop=test_crop, follow_edges=follow_edges, prepared=prepared, on_saved=saved.append,
                     )
-                    self.messages.put(("test" if test_crop is not None else "done", (path, result)))
+                    self.messages.put(("test" if test_crop is not None else "done", (path, result, saved[0])))
                 except (AssertionError, RuntimeError, *APP_ERRORS) as error:
                     self.messages.put(("error", str(error) or "The print geometry could not be verified."))
 
@@ -326,7 +420,7 @@ def run_window(args, *, standalone=False):
 
         def set_controls(self, state):
             for control in (self.open_button, self.profile_button, self.filaments_button, self.slider, self.entry,
-                            self.export_button, self.edges_button):
+                            self.export_button, self.edges_button, self.layer_button):
                 control.configure(state=state)
             self.update_ready()
 
@@ -339,18 +433,25 @@ def run_window(args, *, standalone=False):
                         continue
                     self.active = False
                     self.set_controls("normal")
-                    if kind == "error":
-                        self.status.configure(text="Export failed.")
-                        messagebox.showerror("Could not export 3MF", value)
+                    if kind in ("error", "preview_error"):
+                        title = "Could not export 3MF" if kind == "error" else "Could not preview layers"
+                        self.status.configure(text=title)
+                        messagebox.showerror(title, value)
                         continue
-                    path, (plan, image, layers, changes) = value
+                    if kind == "layers":
+                        self.prepared = value
+                        self.status.configure(text=self.profile_status())
+                        self.open_viewer()
+                        continue
+                    path, (plan, image, _, changes), artwork = value
                     if kind == "test":
                         self.status.configure(text=f"Saved {path.name}  ·  {changes} {count_label} changes  ·  Original on right in bed view")
                         continue
                     self.draw(self.preview, image)
-                    protected = self.protection_summary(plan)
-                    self.summary.configure(text=f"{self.planner.backing_name(plan)} backing  ·  "
-                                                f"{changes} {count_label} changes  ·  {layers} {layer_label}{protected}")
+                    self.prepared = artwork
+                    if self.viewer is not None and self.viewer.window.winfo_exists():
+                        self.viewer.set_artwork(artwork)
+                    self.show_plan(plan, changes, count_label)
                     self.status.configure(text=f"Saved {path.name}  ·  Artwork prints face down")
             except Empty:
                 pass

@@ -1,7 +1,7 @@
 """Write and locally verify a multipart slicer project."""
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from io import BytesIO
 import json
 from pathlib import Path
@@ -18,8 +18,9 @@ from PIL import Image
 
 from mesh import make_face_mesh, make_mesh, verify_mesh
 from filament_palette import DEFAULT_PALETTE, DEFAULT_SLOTS, HEX_COLOR, MAX_FILAMENTS, Filament, FilamentPalette
-from planner import WIDTH_MM
-from print_dimensions import ART_LAYER_COUNT, BACKING_LAYER_COUNT, FIRST_LAYER_LINE_WIDTH_MM, FIRST_LAYER_MM, LAYER_MM
+from layer_stack import LayerStack, StackPlan
+from planner import WIDTH_MM, Plan
+from print_dimensions import FIRST_LAYER_LINE_WIDTH_MM, FIRST_LAYER_MM, LAYER_MM, Z_LEVELS
 
 
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
@@ -153,21 +154,27 @@ def add_mesh(resources, number, name, vertices, triangles, *, material=None, mat
         ET.SubElement(triangle_list, core("triangle"), v1=str(a), v2=str(b), v3=str(c))
 
 
-def artwork_meshes(layers, top_regions, names):
+def artwork_meshes(layers, top_regions, names, z_levels=Z_LEVELS, face_meshes=None):
     # The planner keeps recipes in viewing order, from backing to face.
     # Reverse the stack and mirror the artwork for a face-down build.
     voxels = layers[::-1, ::-1, ::-1].transpose(1, 0, 2)
+    if z_levels != Z_LEVELS and voxels.shape[2] > 1:
+        starts = np.r_[True, np.any(voxels[:, :, 1:] != voxels[:, :, :-1], axis=(0, 1))]
+        if top_regions:
+            starts[1] = True
+        voxels = voxels[:, :, starts]
+        z_levels = tuple(np.asarray(z_levels)[np.r_[starts, True]])
     for material, name in enumerate(names):
         occupied = voxels == material
         if top_regions:
             occupied[:, :, 0] = False
         if occupied.any():
-            vertices, triangles = make_mesh(occupied)
-            verify_mesh(vertices, triangles, occupied)
+            vertices, triangles = make_mesh(occupied, z_levels)
+            verify_mesh(vertices, triangles, occupied, z_levels)
             yield material + 1, material, name, vertices, triangles
 
     for material, polygons in top_regions or ():
-        vertices, triangles = make_face_mesh(polygons)
+        vertices, triangles = (make_face_mesh(polygons, z_levels) if face_meshes is None else face_meshes[material])
         yield material + len(names) + 1, material, f"{names[material]} artwork face", vertices, triangles
 
 
@@ -194,7 +201,8 @@ def write_package(destination, model, image, *, xml_parts=(), data_parts=()):
             project.writestr(path, content)
 
 
-def build_project(destination, title, layers, image, profile, origin, application, slots, top_regions=None, *, palette=None):
+def build_project(destination, title, layers, image, profile, origin, application, slots, top_regions=None, *,
+                  palette=None, z_levels=Z_LEVELS, face_meshes=None):
     ET.register_namespace("", CORE)
     ET.register_namespace("p", PRODUCTION)
     model = ET.Element(
@@ -224,7 +232,7 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
     settings = ET.Element("config")
     obj = ET.SubElement(settings, "object", id=assembly_id)
     ET.SubElement(obj, "metadata", key="name", value=title)
-    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names):
+    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names, z_levels, face_meshes):
         add_mesh(meshes, number, name, vertices, triangles)
         ET.SubElement(
             components, core("component"),
@@ -254,7 +262,8 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
     ), data_parts=data)
 
 
-def build_portable_project(destination, title, layers, image, palette, top_regions, estimated_changes):
+def build_portable_project(destination, title, layers, image, palette, top_regions, estimated_changes, *,
+                           z_levels=Z_LEVELS, face_meshes=None):
     ET.register_namespace("", CORE)
     model = ET.Element(core("model"), unit="millimeter")
     ET.SubElement(model, core("metadata"), name="Application").text = "Filament Budget"
@@ -262,7 +271,8 @@ def build_portable_project(destination, title, layers, image, palette, top_regio
     ET.SubElement(model, core("metadata"), name="Description").text = (
         f"Face-down artwork. Use {FIRST_LAYER_MM:.2f} mm first-layer height and {LAYER_MM:.2f} mm regular layers. "
         f"Use {FIRST_LAYER_LINE_WIDTH_MM:.2f} mm first-layer width for a 0.4 mm nozzle. "
-        f"Planned filament changes: {estimated_changes}. Check the actual count in your slicer."
+        f"Print height: {z_levels[-1]:.2f} mm. Planned filament changes: {estimated_changes}. "
+        "Check the actual count in your slicer."
     )
     resources = ET.SubElement(model, core("resources"))
     assembly_id = str(2 * len(palette.filaments) + 1)
@@ -271,7 +281,7 @@ def build_portable_project(destination, title, layers, image, palette, top_regio
     for filament in palette.filaments:
         ET.SubElement(materials, core("base"), name=filament.name, displaycolor=filament.color + "FF")
     parts = []
-    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, palette.names):
+    for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, palette.names, z_levels, face_meshes):
         add_mesh(resources, number, name, vertices, triangles, material=material, material_id=material_id)
         parts.append(number)
 
@@ -284,7 +294,7 @@ def build_portable_project(destination, title, layers, image, palette, top_regio
     write_package(destination, model, image, data_parts=((PALETTE_CONFIG, palette.encode()),))
 
 
-def verify_slice(project, folder, slicer):
+def verify_slice(project, folder, slicer, expected_layers):
     output = folder / "slice"
     output.mkdir()
     command = [
@@ -312,12 +322,31 @@ def verify_slice(project, folder, slicer):
     # explicit single-filament report before accepting an omitted total.
     if changes is None and filaments is not None and len(filaments) == 1:
         changes = 0
-    if layer_count != BACKING_LAYER_COUNT + ART_LAYER_COUNT or changes is None:
-        raise ValueError("OrcaSlicer did not report the expected layer count and actual filament changes.")
+    if layer_count != expected_layers or changes is None:
+        raise ValueError(f"OrcaSlicer did not report {expected_layers} layers and an actual filament-change count.")
     return layer_count, changes
 
 
-def write_artwork(planner, plan, write, progress, *, test_crop, follow_edges):
+@dataclass(frozen=True)
+class PreparedArtwork:
+    plan: Plan | StackPlan
+    stack: LayerStack
+    layers: np.ndarray
+    image: Image.Image
+    regions: list | None
+    z_levels: tuple
+    face_meshes: dict | None
+    follow_edges: bool
+
+    def grid_layer(self, number):
+        if not 1 <= number <= self.stack.total:
+            raise ValueError("Layer number is outside the print stack.")
+        low, high = self.stack.heights[number - 1:number + 1]
+        index = np.searchsorted(self.z_levels, (low + high) / 2) - 1
+        return self.layers[:, :, -1 - index]
+
+
+def prepare_artwork(planner, plan, *, progress=lambda _: None, test_crop=None, follow_edges=True):
     progress(f"Building artwork with {plan.changes} estimated changes…")
     masks, grid_image = planner.render(plan)
     follow_edges = follow_edges and test_crop is None
@@ -328,22 +357,29 @@ def write_artwork(planner, plan, write, progress, *, test_crop, follow_edges):
         from print_coupon import build_test_coupon
 
         masks, image, regions = build_test_coupon(planner, plan, test_crop, masks, grid_image, regions)
-    else:
-        image = planner.geometry_preview(masks, regions) if regions is not None else grid_image
+    z_levels = planner.mesh_heights
     try:
-        write(masks, image, regions)
+        face_meshes = {material: make_face_mesh(polygons, z_levels) for material, polygons in regions} if regions else None
     except AssertionError:
         if not follow_edges or regions is None:
             raise
         progress("Using the grid outline after a mesh validation check…")
         regions = planner.top_geometry(plan, masks)
+        face_meshes = {material: make_face_mesh(polygons, z_levels) for material, polygons in regions} if regions else None
+    if test_crop is None:
         image = planner.geometry_preview(masks, regions) if regions is not None else grid_image
-        write(masks, image, regions)
-    return image
+    return PreparedArtwork(plan, planner.stack, masks, image, regions, z_levels, face_meshes, follow_edges)
+
+
+def artwork_for_export(planner, plan, prepared, progress, test_crop, follow_edges):
+    if test_crop is None and prepared is not None and prepared.plan is plan and prepared.follow_edges == follow_edges:
+        return prepared
+    return prepare_artwork(planner, plan, progress=progress, test_crop=test_crop, follow_edges=follow_edges)
 
 
 def export_standalone(planner, budget, destination, *,
-                      progress: Callable[[str], None] = lambda _: None, test_crop=None, follow_edges=True):
+                      progress: Callable[[str], None] = lambda _: None, test_crop=None, follow_edges=True,
+                      prepared=None, on_saved=None):
     """Write a portable multipart model using only the planner and mesh builder."""
     destination = Path(destination).resolve()
     plan = planner.choose(budget)
@@ -351,17 +387,18 @@ def export_standalone(planner, budget, destination, *,
         raise ValueError("A comparison needs a protected detail and a filament-change cap that allows contrast.")
     with TemporaryDirectory(prefix=".filament-budget-", dir=destination.parent) as temporary:
         project = Path(temporary) / "candidate.3mf"
-
-        def write(masks, image, regions):
-            build_portable_project(project, destination.stem, masks, image, planner.palette, regions, plan.changes)
-
-        image = write_artwork(planner, plan, write, progress, test_crop=test_crop, follow_edges=follow_edges)
+        artwork = artwork_for_export(planner, plan, prepared, progress, test_crop, follow_edges)
+        build_portable_project(project, destination.stem, artwork.layers, artwork.image, planner.palette,
+                               artwork.regions, plan.changes, z_levels=artwork.z_levels, face_meshes=artwork.face_meshes)
         project.replace(destination)
-    return plan, image, BACKING_LAYER_COUNT + ART_LAYER_COUNT, plan.changes
+    if on_saved is not None:
+        on_saved(artwork)
+    return plan, artwork.image, planner.stack.total, plan.changes
 
 
 def export_verified(planner, budget, destination, profile, slicer, slots=None,
-                    progress: Callable[[str], None] = lambda _: None, *, test_crop=None, follow_edges=True):
+                    progress: Callable[[str], None] = lambda _: None, *, test_crop=None, follow_edges=True,
+                    prepared=None, on_saved=None):
     title = Path(destination).stem
     palette = planner.palette
     slots = tuple(slots) if slots is not None else palette.slots
@@ -376,10 +413,9 @@ def export_verified(planner, budget, destination, profile, slicer, slots=None,
     estimate_cap = min(budget, planner.max_estimate)
     keep_protection = test_crop is not None or planner.has_protected_top(planner.choose(estimate_cap))
     for attempt in range(4):
-        # Fall back quickly to the zero-change menu if the slicer repeatedly
-        # spends more swaps than the sequence estimate.
+        # Use the lowest feasible estimate if the slicer repeatedly spends more swaps.
         if attempt == 3:
-            estimate_cap = 0
+            estimate_cap = planner.minimum_changes
         plan = planner.choose(estimate_cap)
         if keep_protection and not planner.has_protected_top(plan):
             raise ValueError("No protected print passed this filament-change cap. Try a higher cap.")
@@ -391,16 +427,17 @@ def export_verified(planner, budget, destination, profile, slicer, slots=None,
             folder = Path(temporary)
             project = folder / "candidate.3mf"
 
-            def write(masks, image, regions):
-                build_project(project, title, masks, image, print_settings, origin, application, slots, regions, palette=palette)
-
-            image = write_artwork(planner, plan, write, progress, test_crop=test_crop, follow_edges=follow_edges)
+            artwork = artwork_for_export(planner, plan, prepared, progress, test_crop, follow_edges)
+            build_project(project, title, artwork.layers, artwork.image, print_settings, origin, application, slots,
+                          artwork.regions, palette=palette, z_levels=artwork.z_levels, face_meshes=artwork.face_meshes)
             progress("Slicing to verify the filament-change count…")
-            layers, changes = verify_slice(project, folder, slicer)
+            layers, changes = verify_slice(project, folder, slicer, planner.stack.total)
             if changes <= budget:
                 project.replace(destination)
-                return plan, image, layers, changes
-        if plan.changes == 0:
+                if on_saved is not None:
+                    on_saved(artwork)
+                return plan, artwork.image, layers, changes
+        if estimate_cap == planner.minimum_changes:
             break
-        estimate_cap = max(0, plan.changes - max(1, changes - budget))
+        estimate_cap = max(planner.minimum_changes, min(estimate_cap - 1, plan.changes - max(1, changes - budget)))
     raise ValueError("No candidate passed the selected filament-change cap.")

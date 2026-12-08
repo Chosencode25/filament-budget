@@ -31,8 +31,8 @@ For automatic swap verification, install OrcaSlicer and run `python filament_bud
 
 1. Open an image. Use **Import filament colors** to load a saved color set in the standalone edition, or start with the bundled set and edit its colors.
 2. Open **Filaments & color map**, set **Number of colors**, and choose the slicer slots, colors, and show-through values. The planner may use fewer filaments to stay within the swap limit. Each artwork layer uses up to four colors, and backing layers use up to two. Custom color maps are estimates. The bundled four-color set uses the original swatch calibration.
-3. Set the maximum filament changes. Use **Protect detail** to select light lettering on the face. The verified edition also offers **Trace a line**.
-4. Select **Export 3MF**. The artwork faces the build plate and reads correctly after you flip the finished piece over.
+3. Set the maximum filament changes. In **Layer settings**, you can set 1–64 total layers, up to 16 artwork layers, a multicolor-layer limit, and filament rules for individual layers. Prints start with 13 layers by default. Use **Protect detail** to select light lettering on the face. The verified edition also offers **Trace a line**.
+4. Open **View layers** to inspect each layer in build-plate orientation, with its height and filament coverage. Then select **Export 3MF**. The artwork faces the build plate and reads correctly after you flip the finished piece over.
 
 In your slicer, use a 0.12 mm first layer, 0.08 mm regular layers, and 100% infill. Use a 0.42 mm first-layer line width with a 0.4 mm nozzle. The verified edition includes these settings in the selected printer profile. The bundled printer profile is for the Anycubic Kobra S1.
 
