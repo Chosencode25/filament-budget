@@ -16,7 +16,7 @@ from print_dimensions import FIRST_LAYER_MM, LAYER_MM
 
 DEFAULT_SLOTS = (1, 4, 3, 2)
 MAX_FILAMENTS = 9
-DEFAULT_SHOW_THROUGH = 18.0
+DEFAULT_SHOW_THROUGH = 70.0
 HEX_COLOR = re.compile(r"#[0-9a-f]{6}", re.IGNORECASE)
 
 
@@ -105,10 +105,11 @@ class FilamentPalette:
 
 
 CALIBRATED_FILAMENTS = (
-    Filament(1, "White", "#EFF0F1"),
-    Filament(4, "Interstellar Violet", "#37077A"),
-    Filament(3, "Blue", "#003594"),
-    Filament(2, "Black", "#212721"),
+    # Preserve the bundled measured preset and its saved-project representation.
+    Filament(1, "White", "#EFF0F1", show_through=18.0),
+    Filament(4, "Interstellar Violet", "#37077A", show_through=18.0),
+    Filament(3, "Blue", "#003594", show_through=18.0),
+    Filament(2, "Black", "#212721", show_through=18.0),
 )
 DEFAULT_PALETTE = FilamentPalette(CALIBRATED_FILAMENTS, calibrated=True)
 
