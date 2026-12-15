@@ -70,3 +70,33 @@ mv -- "$build/dist/Filament Budget.app" "$build/disk/"
 ln -s /Applications "$build/disk/Applications"
 codesign --verify --deep --strict "$build/disk/Filament Budget.app"
 hdiutil create -volname 'Filament Budget' -srcfolder "$build/disk" -format UDZO "$destination"
+
+# This preference belongs to the local checkout so packaging on another
+# machine never implicitly replaces that machine's installed application.
+if [[ $(git config --local --bool --get filamentbudget.installAfterBuild 2>/dev/null || true) == true ]]; then
+    target="/Applications/Filament Budget.app"
+    stage=$(mktemp -d /Applications/.filament-budget.XXXXXXXX)
+    trap 'rm -rf -- "$build" "$stage"' EXIT
+    candidate="$stage/Filament Budget.app"
+    ditto "$build/disk/Filament Budget.app" "$candidate"
+    codesign --verify --deep --strict "$candidate"
+    "$python" - "$candidate" "$target" <<'PY'
+import ctypes
+import os
+import sys
+
+candidate, target = sys.argv[1:]
+if os.path.lexists(target):
+    if os.path.islink(target) or not os.path.isdir(target):
+        raise SystemExit(f"Unexpected installation path: {target}")
+    # macOS swaps both bundles atomically. Failure leaves the installed app intact.
+    rename_swap = 0x00000002
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renamex_np(os.fsencode(candidate), os.fsencode(target), rename_swap):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
+else:
+    os.rename(candidate, target)
+PY
+    echo "Installed $target"
+fi

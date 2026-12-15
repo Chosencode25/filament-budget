@@ -28,7 +28,7 @@ def layer_view(artwork, palette, number):
 
 
 class LayerViewer:
-    def __init__(self, parent, artwork, palette):
+    def __init__(self, parent, artwork, palette, *, preparing=False):
         self.window = tk.Toplevel(parent)
         self.window.title("Print layers")
         self.window.transient(parent)
@@ -46,6 +46,7 @@ class LayerViewer:
         self.title.pack(fill="x", expand=True)
         self.info = ttk.Label(panel, anchor="center")
         self.info.pack(fill="x", pady=(6, 8))
+        self.status = ttk.Label(panel, anchor="center")
         self.preview = ttk.Label(panel, anchor="center")
         self.preview.pack()
         self.legend = ttk.Frame(panel)
@@ -54,9 +55,13 @@ class LayerViewer:
         self.window.bind("<Right>", lambda _event: self.move(1))
         self.window.bind("<Escape>", lambda _event: self.window.destroy())
         self.set_artwork(artwork)
+        if preparing:
+            self.status.configure(text="Grid preview · preparing print outlines…")
+            self.status.pack(fill="x", before=self.preview, pady=(0, 8))
         self.window.focus_set()
 
     def set_artwork(self, artwork):
+        self.status.pack_forget()
         self.artwork = artwork
         self.number = min(self.number, artwork.stack.total)
         self.move(0)

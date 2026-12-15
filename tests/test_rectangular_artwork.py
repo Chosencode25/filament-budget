@@ -1,6 +1,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
@@ -26,7 +27,10 @@ class RectangularArtworkTests(unittest.TestCase):
                     self.assertEqual(max(planner.original.size), 160)
                     self.assertEqual(planner.original.getextrema(), ((255, 255),) * 3)
                     plan = planner.choose(0)
-                    artwork = prepare_artwork(planner, plan, follow_edges=False)
+                    provisional = []
+                    artwork = prepare_artwork(planner, plan, follow_edges=False, on_grid=provisional.append)
+                    self.assertEqual(len(provisional), 1)
+                    self.assertIs(provisional[0].layers, artwork.layers)
                     self.assertEqual(artwork.layers.shape[:2][::-1], tuple(value * 4 // 3 for value in dimensions))
                     view, _ = layer_view(artwork, planner.palette, 1)
                     self.assertEqual(view.size, artwork.layers.shape[:2][::-1])
@@ -35,9 +39,12 @@ class RectangularArtworkTests(unittest.TestCase):
                     with ZipFile(target) as archive:
                         model = ET.fromstring(archive.read(MODEL_PATH))
                     points = list(model.iter(f"{{{CORE}}}vertex"))
+                    self.assertEqual(len(points), 8)
                     spans = [max(float(p.get(axis)) for p in points) - min(float(p.get(axis)) for p in points)
                              for axis in "xy"]
                     self.assertEqual(spans, [dimension * 2 / 3 for dimension in dimensions])
+                    with patch("slicer_project.make_mesh", side_effect=AssertionError("Mesh rebuilt")):
+                        export_standalone(planner, 0, target, follow_edges=False, prepared=artwork)
 
     def test_opening_old_projects_repositions_selections_from_the_padded_canvas(self):
         from io import BytesIO

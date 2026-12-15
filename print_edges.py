@@ -4,11 +4,11 @@ from collections import defaultdict
 from math import ceil, hypot
 
 import numpy as np
-from shapely import STRtree, box, get_parts, intersects_xy, polygonize, union_all
+from shapely import STRtree, box, get_num_interior_rings, get_parts, get_type_id, intersects_xy, polygonize, union_all
 from shapely.errors import GEOSException
 from shapely.geometry import LineString, MultiPoint
 
-from cover_strokes import PRECISION_MM, grid_polygons
+from cover_strokes import PRECISION_MM, grid_regions
 from print_dimensions import fitted_image_size
 
 
@@ -25,6 +25,7 @@ class SourceEdges:
         self.pixels = np.asarray(image)
         self.pixels_per_mm = np.array(image.size) / (width, depth)
         self.probe = max(0.12, 0.55 / min(self.pixels_per_mm))
+        self.offsets = np.linspace(-MAX_MOVE, MAX_MOVE, 9)
 
     def sample(self, points):
         positions = points * self.pixels_per_mm - 0.5
@@ -47,10 +48,11 @@ class SourceEdges:
         normal = np.array((-tangent[1], tangent[0]))
         count = 2 if corner_arm else max(2, ceil(length / SAMPLE_SPACING))
         fractions = (np.arange(count) + 0.5) / count
-        offsets = np.linspace(-MAX_MOVE, MAX_MOVE, 9)
-        samples = start + fractions[:, None, None] * (end - start) + offsets[None, :, None] * normal
-        cross = self.sample(samples + normal * self.probe) - self.sample(samples - normal * self.probe)
-        along = self.sample(samples + tangent * self.probe) - self.sample(samples - tangent * self.probe)
+        samples = start + fractions[:, None, None] * (end - start) + self.offsets[None, :, None] * normal
+        across_probe, along_probe = normal * self.probe, tangent * self.probe
+        probes = np.array((across_probe, -across_probe, along_probe, -along_probe))
+        across_high, across_low, along_high, along_low = self.sample(samples + probes[:, None, None, :])
+        cross, along = across_high - across_low, along_high - along_low
         contrast = np.linalg.norm(cross, axis=-1) / np.sqrt(3)
         drift = np.linalg.norm(along, axis=-1) / np.sqrt(3)
         valid = (contrast >= MIN_CONTRAST) & (drift <= MAX_SLOPE * contrast)
@@ -61,7 +63,7 @@ class SourceEdges:
         supported = valid[rows, best]
         if supported.mean() < 0.9:
             return False
-        selected = offsets[best]
+        selected = self.offsets[best]
         supported &= np.abs(selected - np.median(selected[supported])) <= (0.17 if corner_arm else 0.22)
         if supported.mean() < 0.9:
             return False
@@ -119,7 +121,11 @@ def polygon_parts(shape):
 
 
 def topology(shape):
-    return sorted(len(part.interiors) for part in polygon_parts(shape))
+    from shapely import GeometryType, is_empty
+
+    parts = get_parts(shape)
+    polygons = parts[(get_type_id(parts) == GeometryType.POLYGON) & ~is_empty(parts)]
+    return np.sort(get_num_interior_rings(polygons)).tolist()
 
 
 def crosses_other_edges(sweep, line, anchors, indexes, lines, tree, previous):
@@ -132,21 +138,26 @@ def crosses_other_edges(sweep, line, anchors, indexes, lines, tree, previous):
 
 
 def exchange_strip(first, second, strip):
-    slices = tuple(union_all(polygon_parts(region.intersection(strip, grid_size=PRECISION_MM)), grid_size=PRECISION_MM)
-                   for region in (first, second))
-    if abs(sum(piece.area for piece in slices) - strip.area) > 1e-6:
+    originals = first, second
+    covered = sum(region.intersection(strip, grid_size=PRECISION_MM).area for region in originals)
+    if abs(covered - strip.area) > 1e-6:
         return None
-    result = tuple(
-        region.difference(strip, grid_size=PRECISION_MM).union(piece, grid_size=PRECISION_MM)
-        for region, piece in zip((first, second), slices[::-1], strict=True)
-    )
+    # Within a strip covered by these two materials, toggle membership on both sides.
+    result = tuple(region.symmetric_difference(strip, grid_size=PRECISION_MM) for region in originals)
     if all(region.is_valid and topology(region) == topology(original)
-           for region, original in zip(result, (first, second), strict=True)):
+           for region, original in zip(result, originals, strict=True)):
         return result
     return None
 
 
 def straighten_chain(points, indexes, materials, regions, source, lines, tree, previous, locked):
+    supported_arms = {}
+
+    def supports_arm(index):
+        if index not in supported_arms:
+            supported_arms[index] = source.supports(points[index], points[index + 1], corner_arm=True)
+        return supported_arms[index]
+
     start = 0
     while start < len(indexes) - 2:
         stop = min(start + 24, len(indexes))
@@ -165,8 +176,7 @@ def straighten_chain(points, indexes, materials, regions, source, lines, tree, p
                 continue
             moves = np.diff(vertices, axis=0)
             turns = np.flatnonzero(np.any(moves[:-1] != moves[1:], axis=1)) + 1
-            if any(source.supports(vertices[i - 1], vertices[i], corner_arm=True)
-                   and source.supports(vertices[i], vertices[i + 1], corner_arm=True) for i in turns):
+            if any(supports_arm(start + i - 1) and supports_arm(start + i) for i in turns):
                 continue
             line = LineString((origin, target))
             if locked is not None and line.intersects(locked):
@@ -203,7 +213,7 @@ def follow_source_edges(labels, image, width, locked=None, *, depth=None):
     source = SourceEdges(image, width, depth)
     previous = []
     try:
-        regions = {int(material): grid_polygons(labels, material, width, depth=depth) for material in np.unique(labels)}
+        regions = grid_regions(labels, width, depth=depth)
         for points, indexes in boundary_chains(edges, pairs, columns, rows):
             if len(indexes) >= 3:
                 straighten_chain(np.array(points) * cell, indexes, pairs[indexes[0]], regions,

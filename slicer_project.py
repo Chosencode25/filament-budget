@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from colorsys import rgb_to_hsv
 from dataclasses import dataclass, replace
+from functools import cached_property
 from io import BytesIO
 import json
 from pathlib import Path
@@ -165,7 +166,7 @@ def add_mesh(resources, number, name, vertices, triangles, *, material=None, mat
         ET.SubElement(triangle_list, core("triangle"), v1=str(a), v2=str(b), v3=str(c))
 
 
-def artwork_meshes(layers, top_regions, names, z_levels=Z_LEVELS, face_meshes=None, *, width=WIDTH_MM, depth=None):
+def material_meshes(layers, top_regions, color_count, z_levels, face_meshes, width, depth):
     # The planner keeps recipes in viewing order, from backing to face.
     # Reverse the stack and mirror the artwork for a face-down build.
     voxels = layers[::-1, ::-1, ::-1].transpose(1, 0, 2)
@@ -175,19 +176,29 @@ def artwork_meshes(layers, top_regions, names, z_levels=Z_LEVELS, face_meshes=No
             starts[1] = True
         voxels = voxels[:, :, starts]
         z_levels = tuple(np.asarray(z_levels)[np.r_[starts, True]])
-    for material, name in enumerate(names):
+    for material in range(color_count):
         occupied = voxels == material
         if top_regions:
             occupied[:, :, 0] = False
         if occupied.any():
             vertices, triangles = make_mesh(occupied, z_levels, width, depth=depth)
             verify_mesh(vertices, triangles, occupied, z_levels, width, depth=depth)
-            yield material + 1, material, name, vertices, triangles
+            yield material, False, vertices, triangles
 
     for material, polygons in top_regions or ():
         vertices, triangles = (make_face_mesh(polygons, z_levels, width, depth=depth)
                                if face_meshes is None else face_meshes[material])
-        yield material + len(names) + 1, material, f"{names[material]} artwork face", vertices, triangles
+        yield material, True, vertices, triangles
+
+
+def artwork_meshes(layers, top_regions, names, z_levels=Z_LEVELS, face_meshes=None, *, width=WIDTH_MM, depth=None,
+                   meshes=None):
+    if meshes is None:
+        meshes = material_meshes(layers, top_regions, len(names), z_levels, face_meshes, width, depth)
+    for material, face, vertices, triangles in meshes:
+        number = material + 1 + (len(names) if face else 0)
+        name = f"{names[material]} artwork face" if face else names[material]
+        yield number, material, name, vertices, triangles
 
 
 def filament_part_names(palette, slots):
@@ -226,7 +237,9 @@ def write_package(destination, model, image, *, xml_parts=(), data_parts=()):
 
     with ZipFile(destination, "w", compression=ZIP_DEFLATED) as project:
         for path, tree in (("[Content_Types].xml", types), ("_rels/.rels", links), (MODEL_PATH, model), *xml_parts):
-            project.writestr(path, ET.tostring(tree, encoding="utf-8", xml_declaration=True))
+            compression_level = 1 if path in (MODEL_PATH, PART_PATH) else None
+            project.writestr(path, ET.tostring(tree, encoding="utf-8", xml_declaration=True),
+                             compresslevel=compression_level)
         project.writestr(PREVIEW_PATH, thumbnail.getvalue())
         for path, content in data_parts:
             project.writestr(path, content)
@@ -239,7 +252,7 @@ def add_filament_assignment(obj, number, name, slot):
 
 
 def build_project(destination, title, layers, image, profile, origin, application, slots, top_regions=None, *,
-                  palette=None, z_levels=Z_LEVELS, face_meshes=None, width=WIDTH_MM, depth=None):
+                  palette=None, z_levels=Z_LEVELS, face_meshes=None, width=WIDTH_MM, depth=None, prepared_meshes=None):
     ET.register_namespace("", CORE)
     ET.register_namespace("p", PRODUCTION)
     model = ET.Element(
@@ -270,7 +283,7 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
     obj = ET.SubElement(settings, "object", id=assembly_id)
     ET.SubElement(obj, "metadata", key="name", value=title)
     for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names, z_levels, face_meshes,
-                                                                     width=width, depth=depth):
+                                                                     width=width, depth=depth, meshes=prepared_meshes):
         add_mesh(meshes, number, name, vertices, triangles)
         ET.SubElement(
             components, core("component"),
@@ -299,7 +312,7 @@ def build_project(destination, title, layers, image, profile, origin, applicatio
 
 
 def build_portable_project(destination, title, layers, image, palette, top_regions, estimated_changes, *,
-                           z_levels=Z_LEVELS, face_meshes=None, width=WIDTH_MM, depth=None):
+                           z_levels=Z_LEVELS, face_meshes=None, width=WIDTH_MM, depth=None, prepared_meshes=None):
     ET.register_namespace("", CORE)
     model = ET.Element(core("model"), unit="millimeter")
     ET.SubElement(model, core("metadata"), name="Application").text = "Filament Budget"
@@ -322,7 +335,7 @@ def build_portable_project(destination, title, layers, image, palette, top_regio
     parts = []
     names = filament_part_names(palette, palette.slots)
     for number, material, name, vertices, triangles in artwork_meshes(layers, top_regions, names, z_levels, face_meshes,
-                                                                     width=width, depth=depth):
+                                                                     width=width, depth=depth, meshes=prepared_meshes):
         add_mesh(resources, number, name, vertices, triangles, material=material, material_id=material_id)
         add_filament_assignment(obj, number, name, palette.slots[material])
         parts.append(number)
@@ -383,6 +396,11 @@ class PreparedArtwork:
     width: float = WIDTH_MM
     depth: float = WIDTH_MM
 
+    @cached_property
+    def meshes(self):
+        return tuple(material_meshes(self.layers, self.regions, int(self.layers.max()) + 1,
+                                     self.z_levels, self.face_meshes, self.width, self.depth))
+
     def grid_layer(self, number):
         if not 1 <= number <= self.stack.total:
             raise ValueError("Layer number is outside the print stack.")
@@ -391,12 +409,16 @@ class PreparedArtwork:
         return self.layers[:, :, -1 - index]
 
 
-def prepare_artwork(planner, plan, *, progress=lambda _: None, test_crop=None, follow_edges=True):
+def prepare_artwork(planner, plan, *, progress=lambda _: None, test_crop=None, follow_edges=True, on_grid=None):
     width, depth = planner.footprint
     columns, rows = planner.print_size.raster_size(planner.source_size)
     progress(f"Rendering {columns} × {rows} at {width:g} × {depth:g} mm with {plan.changes} estimated changes…")
     masks, grid_image = planner.render(plan)
     follow_edges = follow_edges and test_crop is None
+    z_levels = planner.mesh_heights
+    if on_grid is not None and test_crop is None:
+        on_grid(PreparedArtwork(plan, planner.stack, masks, grid_image, None, z_levels, None,
+                                follow_edges, width, depth))
     if follow_edges:
         progress("Following edges in the source image…")
     regions = planner.top_geometry(plan, masks, follow_edges=follow_edges)
@@ -404,7 +426,6 @@ def prepare_artwork(planner, plan, *, progress=lambda _: None, test_crop=None, f
         from print_coupon import build_test_coupon
 
         masks, image, regions = build_test_coupon(planner, plan, test_crop, masks, grid_image, regions)
-    z_levels = planner.mesh_heights
     try:
         face_meshes = {material: make_face_mesh(polygons, z_levels, width, depth=depth)
                        for material, polygons in regions} if regions else None
@@ -455,13 +476,14 @@ def export_standalone(planner, budget, destination, *,
         if project_template is None:
             build_portable_project(project, destination.stem, artwork.layers, artwork.image, planner.palette,
                                    artwork.regions, plan.changes, z_levels=artwork.z_levels,
-                                   face_meshes=artwork.face_meshes, width=artwork.width, depth=artwork.depth)
+                                   width=artwork.width, depth=artwork.depth, prepared_meshes=artwork.meshes)
         else:
             if planner.has_protected_top(plan):
                 settings["wall_generator"] = "arachne"
             build_project(project, destination.stem, artwork.layers, artwork.image, settings, origin, application,
                           planner.palette.slots, artwork.regions, palette=planner.palette,
-                          z_levels=artwork.z_levels, face_meshes=artwork.face_meshes, width=artwork.width, depth=artwork.depth)
+                          z_levels=artwork.z_levels, width=artwork.width, depth=artwork.depth,
+                          prepared_meshes=artwork.meshes)
         project.replace(destination)
     if on_saved is not None:
         on_saved(artwork)
@@ -503,7 +525,7 @@ def export_verified(planner, budget, destination, profile, slicer, slots=None,
             artwork = artwork_for_export(planner, plan, prepared, progress, test_crop, follow_edges)
             build_project(project, title, artwork.layers, artwork.image, print_settings, origin, application, slots,
                           artwork.regions, palette=palette, z_levels=artwork.z_levels,
-                          face_meshes=artwork.face_meshes, width=artwork.width, depth=artwork.depth)
+                          width=artwork.width, depth=artwork.depth, prepared_meshes=artwork.meshes)
             progress("Slicing to verify the filament-change count…")
             layers, changes = verify_slice(project, folder, slicer, planner.stack.total)
             if changes <= budget:

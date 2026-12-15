@@ -5,6 +5,7 @@ from PIL import Image
 from shapely import box, union_all
 from shapely.geometry import Point
 
+from cover_strokes import grid_regions
 from print_edges import follow_source_edges, surface_labels
 
 
@@ -74,6 +75,17 @@ class SourceEdgeTests(unittest.TestCase):
             membership = intersects_xy(region, centers[None, :], centers[:, None])
             other = intersects_xy(regions[1 - material], centers[None, :], centers[:, None])
             self.assertTrue(np.all(labels[membership & ~other] == material))
+
+    def test_grid_regions_keep_holes_and_point_touching_components(self):
+        labels = np.zeros((5, 7), dtype=np.uint8)
+        labels[:3, :3] = 1
+        labels[1, 1] = 0
+        labels[3:, 3:5] = 1
+        regions = grid_regions(labels, 7, depth=5)
+        expected = box(0, 0, 3, 3).difference(box(1, 1, 2, 2)).union(box(3, 3, 5, 5))
+        self.assertTrue(regions[1].equals(expected))
+        self.assertEqual(regions[0].intersection(regions[1]).area, 0)
+        self.assertTrue(union_all(list(regions.values())).equals(box(0, 0, 7, 5)))
 
 
 if __name__ == "__main__":

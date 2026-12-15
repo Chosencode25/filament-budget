@@ -1,6 +1,6 @@
 """Convert the registered filament masks into closed triangle meshes."""
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 import numpy as np
 
@@ -17,28 +17,80 @@ CELL_FACES = (
 )
 
 
+def rectangles(mask):
+    """Join identical horizontal runs in consecutive rows of an exposed plane."""
+    transitions = np.diff(np.pad(mask, ((0, 0), (1, 1))), axis=1)
+    active = {}
+    for row, changes in enumerate(transitions):
+        current = {}
+        ends = np.flatnonzero(changes).tolist()
+        for span in zip(ends[::2], ends[1::2], strict=True):
+            current[span] = active.pop(span, row)
+        for (left, right), start in active.items():
+            yield left, start, right, row
+        active = current
+    for (left, right), start in active.items():
+        yield left, start, right, len(mask)
+
+
 def boundary_faces(occupied):
+    """Merge exposed cells on each plane and split edges at shared corners."""
     padded = np.pad(occupied, 1)
-    shape = occupied.shape
-    faces, cells = [], []
-    for offset, corners in CELL_FACES:
-        neighbor = padded[tuple(slice(1 + value, 1 + value + end) for value, end in zip(offset, shape, strict=True))]
-        for cell in np.argwhere(occupied & ~neighbor).tolist():
-            x, y, z = cell
-            faces.append(tuple((x + dx, y + dy, z + dz) for dx, dy, dz in corners))
-            cells.append((x, y, z))
-    return faces, cells
+    corners = np.zeros(tuple(size + 1 for size in occupied.shape), dtype=bool)
+    panels = []
+    for offset, template in CELL_FACES:
+        slices = tuple(slice(1 + delta, 1 + delta + size)
+                       for delta, size in zip(offset, occupied.shape, strict=True))
+        exposed = occupied & ~padded[slices]
+        axis = next(i for i, delta in enumerate(offset) if delta)
+        planes = np.moveaxis(exposed, axis, 0)
+        for level in np.flatnonzero(planes.any(axis=(1, 2))).tolist():
+            for left, bottom, right, top in rectangles(planes[level]):
+                low = [bottom, left]
+                high = [top, right]
+                low.insert(axis, level)
+                high.insert(axis, level + 1)
+                bounds = low, high
+                points = [tuple(bounds[side][i] for i, side in enumerate(corner)) for corner in template]
+                for point in points:
+                    corners[point] = True
+                panels.append((points, low, high))
+
+    # A long edge may meet several shorter edges. Give both sides the same
+    # subdivision so the final triangles share edges without T-junctions.
+    for points, low, high in panels:
+        perimeter = []
+        for start, end in zip(points, points[1:] + points[:1], strict=True):
+            perimeter.append(start)
+            for axis in range(3):
+                if abs(end[axis] - start[axis]) <= 1:
+                    continue
+                direction = 1 if end[axis] > start[axis] else -1
+                line = list(start)
+                first = start[axis] + direction
+                line[axis] = slice(first, end[axis], direction)
+                for distance in np.flatnonzero(corners[tuple(line)]).tolist():
+                    line[axis] = first + direction * distance
+                    perimeter.append(tuple(line))
+        yield perimeter, low, high
 
 
 def make_mesh(occupied, z_levels=Z_LEVELS, width=WIDTH_MM, *, depth=None):
-    faces, cells = boundary_faces(occupied)
+    points = []
+    faces = []
+    bounds = []
     edge_uses = defaultdict(list)
-    for face_index, corners in enumerate(faces):
-        for edge, start in enumerate(corners):
-            end = corners[(edge + 1) % 4]
-            edge_uses[tuple(sorted((start, end)))].append((face_index, edge))
+    for perimeter, low, high in boundary_faces(occupied):
+        first = len(points)
+        points.extend(perimeter)
+        face = list(range(first, len(points)))
+        for start, end in zip(face, face[1:] + face[:1], strict=True):
+            a, b = points[start], points[end]
+            edge_uses[min(a, b), max(a, b)].append((len(faces), start, end))
+        faces.append(face)
+        bounds.append((low, high))
 
-    parents = list(range(len(faces) * 4))
+    parents = list(range(len(points)))
 
     def find(vertex):
         while parents[vertex] != vertex:
@@ -47,27 +99,28 @@ def make_mesh(occupied, z_levels=Z_LEVELS, width=WIDTH_MM, *, depth=None):
         return vertex
 
     def pair(first, second):
-        face_a, edge_a = first
-        face_b, edge_b = second
-        next_a, next_b = (edge_a + 1) % 4, (edge_b + 1) % 4
-        assert faces[face_a][edge_a] == faces[face_b][next_b]
-        assert faces[face_a][next_a] == faces[face_b][edge_b]
-        parents[find(4 * face_a + edge_a)] = find(4 * face_b + next_b)
-        parents[find(4 * face_a + next_a)] = find(4 * face_b + edge_b)
+        _, a, b = first
+        _, c, d = second
+        assert points[a] == points[d] and points[b] == points[c]
+        parents[find(a)] = find(d)
+        parents[find(b)] = find(c)
 
-    # Two diagonally adjacent cells can meet at a geometric edge without
-    # sharing a face. Keep their boundary edges separate in the mesh topology.
     split_edges = []
     for ends, uses in edge_uses.items():
         if len(uses) == 2:
             pair(*uses)
             continue
+        # Diagonally touching solids need separate edge fans. Clamp the
+        # segment's low endpoint to each panel's occupied cell range.
         assert len(uses) == 4
-        uses_by_cell = defaultdict(list)
-        for face_index, edge_index in uses:
-            uses_by_cell[cells[face_index]].append((face_index, edge_index))
-        assert len(uses_by_cell) == 2
-        for matching in uses_by_cell.values():
+        by_cell = defaultdict(list)
+        for use in uses:
+            low, high = bounds[use[0]]
+            cell = tuple(min(max(value, lower), upper - 1)
+                         for value, lower, upper in zip(ends[0], low, high, strict=True))
+            by_cell[cell].append(use)
+        assert len(by_cell) == 2
+        for matching in by_cell.values():
             pair(*matching)
             split_edges.append((ends, matching))
 
@@ -79,34 +132,34 @@ def make_mesh(occupied, z_levels=Z_LEVELS, width=WIDTH_MM, *, depth=None):
         return x * step_x, y * step_y, z_levels[z]
 
     indices, vertices, triangles = {}, [], []
-    for face_index, corners in enumerate(faces):
-        for corner, point in enumerate(corners):
-            root = find(4 * face_index + corner)
-            if root not in indices:
-                indices[root] = len(vertices)
-                vertices.append(world(point))
+    for corner, point in enumerate(points):
+        root = find(corner)
+        if root not in indices:
+            indices[root] = len(vertices)
+            vertices.append(world(point))
 
     midpoints = {}
     for ends, matching in split_edges:
         a, b = (world(point) for point in ends)
         index = len(vertices)
         vertices.append(tuple((first + second) / 2 for first, second in zip(a, b, strict=True)))
-        for use in matching:
-            midpoints[use] = index
+        for _, start, _ in matching:
+            midpoints[start] = index
 
-    for face_index, corners in enumerate(faces):
+    for face in faces:
         perimeter = []
-        for corner in range(4):
-            perimeter.append(indices[find(4 * face_index + corner)])
-            midpoint = midpoints.get((face_index, corner))
-            if midpoint is not None:
-                perimeter.append(midpoint)
+        for corner in face:
+            perimeter.append(indices[find(corner)])
+            if corner in midpoints:
+                perimeter.append(midpoints[corner])
         if len(perimeter) == 4:
             a, b, c, d = perimeter
             triangles.extend(((a, b, c), (a, c, d)))
         else:
+            # A center fan retains every subdivision, even on collinear edges.
             center = len(vertices)
-            vertices.append(tuple(sum(axis) / 4 for axis in zip(*(world(point) for point in corners), strict=True)))
+            coordinates = [vertices[index] for index in perimeter]
+            vertices.append(tuple((min(axis) + max(axis)) / 2 for axis in zip(*coordinates, strict=True)))
             triangles.extend((center, start, end) for start, end in zip(perimeter, perimeter[1:] + perimeter[:1], strict=True))
     return vertices, triangles
 
@@ -119,11 +172,16 @@ def verify_mesh(vertices, triangles, occupied, z_levels=Z_LEVELS, width=WIDTH_MM
 
 
 def verify_volume(vertices, triangles, expected):
-    directed = Counter(
-        pair for a, b, c in triangles for pair in ((a, b), (b, c), (c, a))
-    )
-    assert all(count == 1 and directed[b, a] == 1 for (a, b), count in directed.items())
-    a, b, c = np.array(vertices)[np.array(triangles)].transpose(1, 0, 2)
+    faces = np.asarray(triangles, dtype=np.int64)
+    count = len(vertices)
+    assert faces.min() >= 0 and faces.max() < count
+    # Encode directed edges as integers so sorting checks both winding and
+    # manifold edge use without a Python dictionary entry for every edge.
+    following = faces[:, (1, 2, 0)]
+    directed = np.sort((faces * count + following).ravel())
+    reversed_edges = np.sort((following * count + faces).ravel())
+    assert np.all(directed[:-1] != directed[1:]) and np.array_equal(directed, reversed_edges)
+    a, b, c = np.asarray(vertices)[faces].transpose(1, 0, 2)
     assert np.all(np.linalg.norm(np.cross(b - a, c - a), axis=1) > 0)
     measured = np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6
     assert np.isclose(measured, expected)

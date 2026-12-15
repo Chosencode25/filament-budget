@@ -499,19 +499,19 @@ def run_window(args, *, standalone=False):
                     self.viewer.window.destroy()
                 self.viewer = None
 
-        def open_viewer(self):
+        def open_viewer(self, artwork, *, preparing=False):
             from layer_viewer import LayerViewer
 
             if self.viewer is not None and self.viewer.window.winfo_exists():
                 self.viewer.window.lift()
             else:
-                self.viewer = LayerViewer(self.root, self.prepared, self.palette)
+                self.viewer = LayerViewer(self.root, artwork, self.palette, preparing=preparing)
 
         def view_layers(self):
             if self.active or self.settled_plan is None:
                 return
             if self.prepared is not None:
-                self.open_viewer()
+                self.open_viewer(self.prepared)
                 return
             self.active = True
             self.set_controls("disabled")
@@ -520,7 +520,9 @@ def run_window(args, *, standalone=False):
 
             def worker():
                 try:
-                    self.messages.put(("layers", prepare_artwork(planner, plan, follow_edges=edges)))
+                    artwork = prepare_artwork(planner, plan, follow_edges=edges,
+                                              on_grid=lambda grid: self.messages.put(("layer_grid", grid)))
+                    self.messages.put(("layers", artwork))
                 except (AssertionError, RuntimeError, *APP_ERRORS) as error:
                     self.messages.put(("preview_error", str(error) or "The layer geometry could not be prepared."))
 
@@ -623,17 +625,23 @@ def run_window(args, *, standalone=False):
                     if kind == "progress":
                         self.status.configure(text=value)
                         continue
+                    if kind == "layer_grid":
+                        self.open_viewer(value, preparing=True)
+                        continue
                     self.active = False
                     self.set_controls("normal")
                     if kind in ("error", "preview_error"):
                         title = "Could not export 3MF" if kind == "error" else "Could not preview layers"
                         self.status.configure(text=title)
+                        if kind == "preview_error" and self.viewer is not None and self.viewer.window.winfo_exists():
+                            self.viewer.status.configure(text="Grid preview · print outlines unavailable")
                         messagebox.showerror(title, value)
                         continue
                     if kind == "layers":
                         self.prepared = value
                         self.status.configure(text=self.profile_status())
-                        self.open_viewer()
+                        if self.viewer is not None and self.viewer.window.winfo_exists():
+                            self.viewer.set_artwork(value)
                         continue
                     path, (plan, image, _, changes), artwork = value
                     if kind == "test":

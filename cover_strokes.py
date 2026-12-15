@@ -1,6 +1,7 @@
 """Protected paths for the supplied Ride the Lightning artwork."""
 
 import json
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -18,15 +19,37 @@ SMALL_ISLAND_CELLS = 9
 
 
 def grid_polygons(labels, material, width, *, depth=None):
+    return grid_regions(labels == material, width, depth=depth).get(True, Polygon())
+
+
+def grid_regions(labels, width, *, depth=None):
+    """Build all material outlines from runs, merging repeated rows of each run."""
     height, columns = labels.shape
     depth = width * height / columns if depth is None else depth
     step_x, step_y = width / columns, depth / height
-    rectangles = []
-    for y, row in enumerate(labels == material):
-        edges = np.flatnonzero(np.diff(np.pad(row, 1)))
-        rectangles.extend(box(left * step_x, y * step_y, right * step_x, (y + 1) * step_y)
-                          for left, right in edges.reshape(-1, 2))
-    return union_all(rectangles, grid_size=PRECISION_MM)
+    changes = labels[:, :-1] != labels[:, 1:]
+    if not changes.any() and np.all(labels[:, 0] == labels[0, 0]):
+        return {int(labels[0, 0]): box(0, 0, width, depth)}
+    rectangles = defaultdict(list)
+    active = {}
+
+    def finish(key, start, stop):
+        material, left, right = key
+        rectangles[material].append((left * step_x, start * step_y, right * step_x, stop * step_y))
+
+    for y, row in enumerate(changes):
+        edges = [0, *(np.flatnonzero(row) + 1).tolist(), columns]
+        current = {}
+        for left, right in zip(edges, edges[1:]):
+            key = int(labels[y, left]), left, right
+            current[key] = active.pop(key, y)
+        for key, start in active.items():
+            finish(key, start, y)
+        active = current
+    for key, start in active.items():
+        finish(key, start, height)
+    return {material: union_all(box(*np.asarray(bounds).T), grid_size=PRECISION_MM)
+            for material, bounds in rectangles.items()}
 
 
 def merge_islands(top, limit=SMALL_ISLAND_CELLS, *, preserve_wordmark=False):
@@ -93,10 +116,8 @@ class ProtectedDetails:
         materials = sorted(set(top.flat) | set(alternate.flat) | {highlight, dark})
         original_regions = outlines
         if original_regions is None:
-            original_regions = {material: grid_polygons(top, material, self.width, depth=self.depth)
-                                for material in np.unique(top)}
-        alternate_regions = {material: grid_polygons(alternate, material, self.width, depth=self.depth)
-                             for material in np.unique(alternate)}
+            original_regions = grid_regions(top, self.width, depth=self.depth)
+        alternate_regions = grid_regions(alternate, self.width, depth=self.depth)
         result = []
         for material in materials:
             original = original_regions.get(material, Polygon())

@@ -12,11 +12,39 @@ from color_math import linear_to_srgb, srgb_to_linear
 from filament_budget import DEFAULT_PROFILE
 from filament_palette import DEFAULT_PALETTE, RECIPES, Filament, FilamentPalette, calibrated_map, generate_map, rgb_colors
 from planner import GRID_SIDE
+from mesh import make_mesh, verify_mesh
 from print_dimensions import Z_LEVELS
 from slicer_project import CORE, PART_PATH, build_project, load_profile
 
 
 class FaceDownTests(unittest.TestCase):
+    def test_merged_panels_preserve_holes_steps_and_diagonal_contacts(self):
+        mask = np.zeros((60, 40, 4), dtype=bool)
+        mask[:, :, 3] = True
+        mask[:30, :20, :3] = True
+        mask[30:, 20:, :3] = True
+        mask[4:8, 4:8, :] = False
+        mask[30:45, :20, 1] = True
+        vertices, triangles = make_mesh(mask, width=60, depth=40)
+        verify_mesh(vertices, triangles, mask, width=60, depth=40)
+        self.assertLess(len(triangles), 300)
+
+        # Reconstruct each layer from the vertical walls at cell interiors.
+        faces = np.asarray(vertices)[np.asarray(triangles)]
+        walls = faces[np.ptp(faces[:, :, 0], axis=1) == 0]
+        for layer, (low, high) in enumerate(zip(Z_LEVELS, Z_LEVELS[1:])):
+            z = low + 0.371 * (high - low)
+            crossings = np.zeros((61, 40), dtype=int)
+            for wall in walls:
+                ys = []
+                for a, b in zip(wall, np.roll(wall, -1, axis=0), strict=True):
+                    if (a[2] < z) != (b[2] < z):
+                        ys.append(a[1] + (b[1] - a[1]) * (z - a[2]) / (b[2] - a[2]))
+                if ys:
+                    start, end = sorted(round(y) for y in ys)
+                    crossings[round(wall[0, 0]), start:end] += 1
+            np.testing.assert_array_equal(crossings.cumsum(axis=0)[:-1] % 2, mask[:, :, layer])
+
     def test_thin_first_layer_preserves_total_thickness(self):
         self.assertEqual(Z_LEVELS, (0, 0.12, 0.20, 0.28, 1.08))
 
