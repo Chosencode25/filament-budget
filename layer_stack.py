@@ -132,6 +132,9 @@ class StackPlanner:
         returned = np.repeat([[f.show_through / 100] for f in palette.filaments], 3, axis=1)
         references = {(f.name, f.color, f.show_through): index for index, f in enumerate(CALIBRATED_FILAMENTS)}
         for index, filament in enumerate(palette.filaments):
+            if palette.transmission:
+                returned[index] = palette.transmission[index]
+                continue
             key = (filament.name, filament.color.upper(), filament.show_through)
             reference = index if palette.calibrated else references.get(key)
             if reference is not None:

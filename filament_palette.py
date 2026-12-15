@@ -57,10 +57,23 @@ def rgb_colors(colors):
 class FilamentPalette:
     filaments: tuple
     calibrated: bool = False
+    measurements: tuple = ()
+    transmission: tuple = ()
+    uneven_samples: tuple | None = None
 
     def __post_init__(self):
+        if self.uneven_samples is not None and (not self.measurements or
+                any(type(i) is not int or not 0 <= i < 160 for i in self.uneven_samples)):
+            raise ValueError("Invalid calibration sample locations.")
         if not 1 <= len(self.filaments) <= MAX_FILAMENTS or len(set(self.slots)) != len(self.slots):
             raise ValueError(f"Select 1 to {MAX_FILAMENTS} distinct slicer slots.")
+        if self.measurements or self.transmission:
+            if (self.calibrated or len(self.filaments) != 4 or len(self.measurements) != len(RECIPES)
+                    or not all(HEX_COLOR.fullmatch(color) for color in self.measurements)
+                    or len(self.transmission) != 4
+                    or any(len(row) != 3 or not all(0 <= value <= 1 for value in row)
+                           for row in self.transmission)):
+                raise ValueError("Invalid four-filament calibration.")
         if self.calibrated:
             if len(self.filaments) != len(DEFAULT_SLOTS):
                 raise ValueError("The measured map belongs to the original filament set.")
@@ -88,7 +101,8 @@ class FilamentPalette:
 
     def encode(self):
         return json.dumps({"version": 1, "filaments": [asdict(f) for f in self.filaments],
-                           "calibrated": self.calibrated})
+                           "calibrated": self.calibrated, "measurements": self.measurements,
+                           "transmission": self.transmission, "uneven_samples": self.uneven_samples})
 
     @classmethod
     def decode(cls, document):
@@ -97,6 +111,11 @@ class FilamentPalette:
             if values["version"] != 1:
                 raise ValueError("Unknown palette format")
             filaments = tuple(Filament(**entry) for entry in values["filaments"])
+            if values.get("measurements") or values.get("transmission"):
+                uneven = values.get("uneven_samples")
+                return cls(filaments, measurements=tuple(values["measurements"]),
+                           uneven_samples=None if uneven is None else tuple(uneven),
+                           transmission=tuple(tuple(row) for row in values["transmission"]))
             if values.get("calibrated", False):
                 return cls(filaments, calibrated=True)
             return cls.custom(filaments)
@@ -122,6 +141,8 @@ def calibrated_map():
 
 
 def generate_map(palette):
+    if palette.measurements:
+        return rgb_colors(palette.measurements)
     face_thickness = FIRST_LAYER_MM / LAYER_MM
     if palette.calibrated:
         return calibrated_face_map(face_thickness)

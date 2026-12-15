@@ -255,7 +255,7 @@ def run_window(args, *, standalone=False):
             from palette_editor import edit_palette
 
             edit_palette(self.root, self.palette, self.available_filaments, self.apply_filaments,
-                         allow_custom_slots=standalone)
+                         allow_custom_slots=standalone, planner=self.planner, budget=self.current_budget())
 
         def edit_layer_settings(self):
             from layer_editor import edit_layers

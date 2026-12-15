@@ -8,7 +8,7 @@ from filament_palette import MAX_FILAMENTS, Filament, FilamentPalette, generate_
 from print_dimensions import FIRST_LAYER_MM, LAYER_MM
 
 
-def edit_palette(parent, initial, available, apply, *, allow_custom_slots=False):
+def edit_palette(parent, initial, available, apply, *, allow_custom_slots=False, planner=None, budget=None):
     window = tk.Toplevel(parent)
     window.title("Filaments and color map")
     window.transient(parent)
@@ -36,6 +36,7 @@ def edit_palette(parent, initial, available, apply, *, allow_custom_slots=False)
     map_size = 192
     columns, cell = 8, 24
     recipes = None
+    measured = initial if initial.measurements else None
 
     selection = ttk.Frame(panel)
     selection.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
@@ -63,6 +64,8 @@ def edit_palette(parent, initial, available, apply, *, allow_custom_slots=False)
 
     def current_palette():
         filaments = selected_filaments()
+        if measured and set(filaments) == set(measured.filaments) and len(filaments) == 4:
+            return measured
         if len(filaments) == len(initial.filaments) and set(filaments) == set(initial.filaments):
             return initial
         by_slot = {f.slot: f for f in filaments}
@@ -72,6 +75,38 @@ def edit_palette(parent, initial, available, apply, *, allow_custom_slots=False)
                    for chosen, old in zip(ordered, initial.filaments, strict=True)):
                 return FilamentPalette(ordered, calibrated=True)
         return FilamentPalette.custom(filaments)
+
+    def review_palette(*, automatic=False):
+        def accept(profile):
+            nonlocal measured
+            if profile.measurements:
+                measured = profile
+            by_slot = {f.slot: f for f in profile.filaments}
+            size = len(profile.slots)
+            for (slot, name, color, amount), preview in zip(rows[:size], previews[:size], strict=True):
+                filament = by_slot[int(slot.get())]
+                name.set(filament.name)
+                color.set(filament.color)
+                amount.set(str(filament.show_through))
+                preview.configure(background=filament.color)
+
+        try:
+            palette = current_palette()
+        except ValueError as error:
+            status.set(str(error))
+            return
+        if automatic:
+            from selection_editor import edit_selection
+
+            edit_selection(window, palette, planner, budget, accept)
+        else:
+            from calibration_editor import edit_calibration
+
+            edit_calibration(window, palette, accept, planner=planner, budget=budget)
+
+    calibration = ttk.Button(selection, text="Calibrate filaments…", command=review_palette)
+    calibration.pack(side="left", padx=8)
+    ttk.Button(selection, text="Auto-select…", command=lambda: review_palette(automatic=True)).pack(side="left")
 
     def update_map():
         nonlocal redraw_id, visible_palette, columns, cell, recipes
@@ -108,6 +143,8 @@ def edit_palette(parent, initial, available, apply, *, allow_custom_slots=False)
                 canvas.create_rectangle(x, y, x + cell, y + cell, fill=fill, outline="", tags="swatch")
         status.set("Original swatch calibration, adjusted for the thicker artwork face."
                    if visible_palette.calibrated else "Estimated from solid colors and show-through")
+        if visible_palette.measurements:
+            status.set("128 measured colors · Editing colors or percentages clears calibration.")
         use_button.configure(state="normal")
 
     def schedule(*_):
@@ -133,6 +170,7 @@ def edit_palette(parent, initial, available, apply, *, allow_custom_slots=False)
     def change_count(_event=None):
         nonlocal previous_count
         visible = count.get()
+        calibration.configure(state="normal" if visible == 4 else "disabled")
         used = {int(slot.get()) for slot, _, _, _ in rows[:previous_count]}
         for index, widgets in enumerate(row_widgets):
             if index < visible:
